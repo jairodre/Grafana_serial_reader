@@ -1,0 +1,151 @@
+from __future__ import annotations
+
+import importlib.util
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+import uproot
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location("serial_reader", ROOT / "reader" / "serial_reader.py")
+assert SPEC and SPEC.loader
+reader = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = reader
+SPEC.loader.exec_module(reader)
+
+
+class ReaderTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.config = ROOT / "config" / "readers.yaml"
+        self.channels = reader.load_channels(self.config, "rtd")
+
+    def test_output_selection(self) -> None:
+        self.assertEqual(reader.parse_outputs("csv"), {"csv"})
+        self.assertEqual(reader.parse_outputs("root"), {"root"})
+        self.assertEqual(reader.parse_outputs("csv, root"), {"csv", "root"})
+        with self.assertRaisesRegex(ValueError, "Unsupported"):
+            reader.parse_outputs("json")
+
+    def test_independent_rotation_defaults_and_legacy_fallback(self) -> None:
+        parser = reader.build_parser()
+        defaults = parser.parse_args(["--self-test"])
+        self.assertEqual(reader.resolve_rotation_hours(defaults), (24.0, 24.0))
+
+        independent = parser.parse_args(
+            ["--self-test", "--csv-rotate-hours", "6", "--root-rotate-hours", "48"]
+        )
+        self.assertEqual(reader.resolve_rotation_hours(independent), (6.0, 48.0))
+
+        legacy = parser.parse_args(["--self-test", "--rotate-hours", "8"])
+        self.assertEqual(reader.resolve_rotation_hours(legacy), (8.0, 8.0))
+
+    def test_current_rtd_sample(self) -> None:
+        values = reader.parse_csv_line(
+            "8281,0.2527161,109.2492,33.939,33.958,20.673,20.692,0",
+            self.channels,
+        )
+        self.assertEqual(len(values), 8)
+        self.assertEqual(values[0], 8281)
+        self.assertAlmostEqual(values[5], 20.673)
+        self.assertEqual(values[7], 0)
+        self.assertEqual(self.channels[1].dtype, "float")
+
+    def test_wrong_column_count_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "expected 8 values"):
+            reader.parse_csv_line("1,2,3", self.channels)
+
+    def test_scientific_notation_is_numeric(self) -> None:
+        values = reader.parse_csv_line(
+            "8281,2.5e-1,1.092492e2,33.939,33.958,20.673,20.692,0",
+            self.channels,
+        )
+        self.assertAlmostEqual(values[1], 0.25)
+
+    def test_non_finite_value_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "not finite"):
+            reader.parse_csv_line(
+                "8281,nan,109.2,33.9,33.9,20.6,20.6,0", self.channels
+            )
+
+    def test_reader_entry_supplies_its_self_test_sample(self) -> None:
+        sample = reader.configured_sample_line(self.config, self.channels, "rtd")
+        values = reader.parse_csv_line(sample, self.channels)
+        self.assertEqual(values[0], 8281)
+        self.assertAlmostEqual(values[5], 20.673)
+
+    def test_one_file_selects_different_reader_layouts(self) -> None:
+        scale = reader.load_channels(self.config, "scale")
+        opc4 = reader.load_channels(self.config, "opc4")
+        self.assertEqual([channel.name for channel in scale], ["raw", "weight"])
+        self.assertEqual(len(opc4), 4)
+
+    def test_output_basename_cannot_escape_data_directory(self) -> None:
+        self.assertEqual(reader.validate_basename("rtd-data_1"), "rtd-data_1")
+        with self.assertRaisesRegex(ValueError, "may not be a path"):
+            reader.validate_basename("../outside")
+
+    def test_non_integer_fault_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "expected an integer"):
+            reader.parse_csv_line(
+                "8281,0.25,109.2,33.9,33.9,20.6,20.6,0.5", self.channels
+            )
+
+    def test_csv_and_root_outputs_are_parallel(self) -> None:
+        values = reader.parse_csv_line(
+            "8281,0.2527161,109.2492,33.939,33.958,20.673,20.692,0",
+            self.channels,
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            csv_sink = reader.CsvSink(base / "csv", "sample", self.channels)
+            root_sink = reader.RootSink(base / "root", "sample", self.channels, batch_size=2)
+            timestamp = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+            csv_sink.write(timestamp, values)
+            root_sink.write(timestamp, values)
+            csv_path = csv_sink.path
+            root_path = root_sink.path
+            csv_sink.close()
+            root_sink.close()
+
+            rows = csv_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(rows), 2)
+            with uproot.open(root_path) as root_file:
+                tree = root_file["sensor_data"]
+                self.assertEqual(tree.num_entries, 1)
+                arrays = tree.arrays(library="np")
+                self.assertEqual(int(arrays["RTD1_raw"][0]), 8281)
+                self.assertAlmostEqual(float(arrays["RTD1_T_cal_C"][0]), 20.673)
+
+    def test_self_test_creates_only_selected_file_formats(self) -> None:
+        parser = reader.build_parser()
+        for output, expected_csv, expected_root in (
+            ("csv", True, False),
+            ("root", False, True),
+            ("csv,root", True, True),
+        ):
+            with self.subTest(output=output), tempfile.TemporaryDirectory() as temp:
+                args = parser.parse_args(
+                    [
+                        "--self-test",
+                        "--config",
+                        str(self.config),
+                        "--reader",
+                        "rtd",
+                        "--data-dir",
+                        temp,
+                        "--outputs",
+                        output,
+                    ]
+                )
+                self.assertEqual(reader.self_test(args), 0)
+                target = Path(temp) / "self-test"
+                self.assertEqual(bool(list((target / "csv").glob("*.csv"))), expected_csv)
+                self.assertEqual(bool(list((target / "root").glob("*.root"))), expected_root)
+
+
+if __name__ == "__main__":
+    unittest.main()

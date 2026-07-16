@@ -1,0 +1,62 @@
+defaults:
+  baudrate: 115200
+  outputs: [csv, root]
+  measurement: arduino_data
+  root_batch_size: 64
+  csv_rotate_hours: 24
+  root_rotate_hours: 24
+  device_reset_seconds: 2
+
+readers:
+  rtd:
+    enabled: true
+    port: /dev/ttyACM0
+    output_basename: rtd_data
+    setup: rtd_setup
+    sample_line: "8281,0.2527161,109.2492,33.939,33.958,20.673,20.692,0"
+    sensors:
+      RTD1:
+        enabled: true
+        channels: 8
+        fields:
+          - {name: raw, type: int, unit: ADC}
+          - {name: ratio, unit: ratio}
+          - {name: R_rtd_ohm, unit: ohm}
+          - {name: T_raw_C, unit: C}
+          - {name: T_raw_kal_C, unit: C}
+          - {name: T_cal_C, unit: C}
+          - {name: T_cal_kal_C, unit: C}
+          - {name: fault_decimal, type: int, unit: code}
+
+  scale:
+    enabled: false
+    port: /dev/ttyACM1
+    baudrate: 9600
+    output_basename: scale_data
+    outputs: [csv]
+    setup: scale_setup
+    sample_line: "12345,125.5"
+    sensors:
+      Scale:
+        enabled: true
+        channels: 2
+        fields:
+          - {name: raw, unit: count}
+          - {name: weight, unit: g}
+
+  opc4:
+    enabled: false
+    port: /dev/ttyACM2
+    output_basename: opc4_data
+    outputs: [root]
+    setup: opc4_setup
+    sample_line: "1.0,2.0,3.0,4.0"
+    sensors:
+      OPC4:
+        enabled: true
+        channels: 4
+        fields:
+          - {name: CH0, unit: V}
+          - {name: CH1, unit: V}
+          - {name: CH2, unit: V}
+          - {name: CH3, unit: V}
