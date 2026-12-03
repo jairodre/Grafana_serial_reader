@@ -114,77 +114,156 @@ Do not edit generated `app/runtime/generated.linux.yaml`; it is recreated from
 
 To start from a ready-made setup, copy one of the files in `examples/` over
 `config/readers.yaml` (see `examples/README.md` for what each one shows).
+The next section explains every setting with one complete example.
 
-One top-level reader means one physical serial port. Several logical sensors may
-share that reader when all values arrive in the same line. Several physical
-ports are several enabled reader entries and become independently supervised
-processes/containers.
+## A complete `readers.yaml`, explained
 
-Local output per reader is selected with:
-
-```yaml
-outputs: [csv]
-outputs: [root]
-outputs: [csv, root]
-```
-
-`sample_line` is used only by validation/self-test. It is never sent to the
-device and never inserted as acquired data.
-
-### Separators, hidden values, and skipped values
+This one example uses every main setting: two devices, a tab separator, several
+graphs, values hidden from Grafana, an ignored value, and two dashboards. The
+`[n]` markers point to the explanations below. The same file is in
+`examples/complete-example.yaml`.
 
 ```yaml
+defaults:
+  delimiter: comma                 # [2] separator unless a reader sets its own
+  baudrate: 115200
+  outputs: [csv, root]             # [7] files saved for every reader
+  measurement: arduino_data
+
 readers:
-  rtd:
-    delimiter: tab          # comma (default), tab, semicolon, space, auto, or one symbol like |
-    sample_line: "8281\t0.2527\t109.2"
+  currentsensor:                   # [1] reader = one device on one serial port
+    enabled: true
+    port: /dev/ttyACM0
+    output_basename: current_data  # [7] file names: current_data_<time>.csv/.root
+    setup: currentsensor_setup
+    dashboard: Current monitoring  # [6] Grafana dashboard for this reader
+    delimiter: tab                 # [2] this device separates values with tabs
+    sample_line: "1.08\t0.00\t1.11\t3.32\t26.6\t0.25\t0"   # [3] 7 values, for validate/selftest only
     sensors:
-      RTD1:
+      L2:                          # [4] sensor = a group of values in the line
         enabled: true
+        title: Line 2              # [4] graph title
         channels: 3
-        fields:
-          - {name: raw, type: int, unit: ADC}
-          - {name: ratio, unit: ratio, plot: false}   # saved to CSV/ROOT, not sent to Grafana
-          - {name: spare, skip: true}                 # in the line, but ignored everywhere
-```
-
-### Graphs in Grafana
-
-The **Serial Sensor Overview** dashboard is generated from `readers.yaml` on
-`start`, `startservices`, and `resetscripts`: one graph plus a latest-values
-panel per sensor, titled with the sensor name, with legend names such as
-`L2T/L2 Total`. Give several sensors the same `title` to share one graph:
-
-```yaml
-      L2:
-        enabled: true
-        title: Line 2 currents
-        channels: 3
-        fields: [...]
+        fields:                    # [3] one field per value, in line order
+          - {name: L2 U1, unit: A}                # value 1
+          - {name: L2 U2, unit: A}                # value 2
+          - {name: L2 U3, unit: A}                # value 3
       L2T:
         enabled: true
-        title: Line 2 currents   # same graph as L2
+        title: Line 2              # [4] same title as L2: same graph
         channels: 1
-        fields: [...]
-```
+        fields:
+          - {name: L2 Total, unit: A}             # value 4
+      Rack:
+        enabled: true              # [4] its own graph, titled "Rack"
+        channels: 3
+        fields:
+          - {name: Temp, unit: C}                 # value 5
+          - {name: Vref, unit: V, plot: false}    # value 6  [5] saved to files, not in Grafana
+          - {name: spare, skip: true}             # value 7  [5] must be sent, ignored
 
-Each reader is a section of the dashboard. To give a reader its own dashboard,
-set `dashboard:` on it; readers with the same name share one dashboard:
-
-```yaml
-  scale:
+  scale:                           # [1] a second device on another port
     enabled: true
-    dashboard: Scale         # Dashboards → Serial Sensors → Scale
-    port: /dev/ttyACM1
+    port: /dev/ttyUSB0
+    baudrate: 9600
+    output_basename: scale_data
+    outputs: [csv]                 # [7] this reader saves CSV only
+    setup: scale_setup
+    dashboard: Scale               # [6] its own Grafana dashboard
+    sample_line: "12345,125.5"     # [2] default comma separator
+    sensors:
+      Scale:
+        enabled: true
+        title: Weight
+        channels: 2
+        fields:
+          - {name: raw, type: int, unit: count, plot: false}   # [5] file only
+          - {name: weight, unit: g}
 ```
 
-Dashboards no reader uses any more are removed. Changes saved to a generated
-dashboard in Grafana are replaced when it is regenerated; use **Save as** for a
-custom copy.
+**What it produces in Grafana**
 
-Every field is one value of the line, in order. `skip: true` and sensors with
-`enabled: false` still count as columns, so you can hide or drop values without
-moving fields between sensors. After editing, run `validate`, then `resetscripts`.
+```text
+Dashboards → Serial Sensors
+├── Current monitoring                            [6]
+│   └── currentsensor (/dev/ttyACM0)              [1]
+│        ├── graph "Line 2"  L2/L2 U1, L2/L2 U2, L2/L2 U3, L2T/L2 Total   + latest values  [4]
+│        └── graph "Rack"    Rack/Temp                                     + latest values  [4][5]
+└── Scale                                         [6]
+    └── scale (/dev/ttyUSB0)                      [1]
+         └── graph "Weight"  Scale/weight                                  + latest values
+```
+
+**What it saves to files** `[7]`: `data/csv/current_data_<time>.csv` and
+`data/root/current_data_<time>.root` with 6 columns (L2 U1 … Vref; `spare` is
+dropped), and `data/csv/scale_data_<time>.csv` with `raw` and `weight`.
+
+### [1] Readers: one per device
+
+Each entry under `readers:` is one device on one serial port (`port:`,
+`baudrate:`). It runs as its own process or container and appears as its own
+section in Grafana. A new device means a new reader.
+
+### [2] Separator: `delimiter`
+
+How values are separated in the line: `comma` (default), `tab`, `semicolon`,
+`space`, `auto` (detects tab, comma, or semicolon per line), or one symbol such
+as `|`. Set it under `defaults:` for all readers or on one reader. In
+`sample_line`, write a tab as `\t` inside double quotes.
+
+### [3] Fields: one per value, in order
+
+Every field of every sensor is one value of the line, in the order written,
+across all sensors of the reader. The `currentsensor` line therefore has 7
+values: 3 (L2) + 1 (L2T) + 3 (Rack). `channels:` must equal the number of
+fields listed under that sensor. A line with a different number of values is
+ignored and reported in the logs. `sample_line` is a made-up line used only by
+`validate` and `selftest`; it is never sent to the device or stored.
+
+### [4] Graphs: sensors and `title`
+
+Each sensor gets one graph plus a panel with its latest values, titled with the
+sensor name. Give several sensors of one reader the same `title` to draw them in
+one graph (`L2` and `L2T` share "Line 2"). A sensor is always a run of
+consecutive values, so to split one line into more graphs, split it into more
+sensors. Legend names are `sensor/channel`, such as `L2T/L2 Total`.
+
+### [5] Hiding and dropping values: `plot` and `skip`
+
+| Setting | Must be in the line | Saved to CSV/ROOT | Shown in Grafana |
+|---|---|---|---|
+| (none) | yes | yes | yes |
+| `plot: false` (`Vref`, `raw`) | yes | yes | no |
+| `skip: true` (`spare`) | yes, not checked | no | no |
+| sensor `enabled: false` | yes, for each of its fields | no | no |
+
+Use these instead of deleting, renaming, or moving fields: the other values keep
+their names, so Grafana shows no duplicate or leftover channels.
+
+### [6] Dashboards: `dashboard`
+
+Readers with the same `dashboard:` name share that dashboard, each as its own
+section. Readers without it go to **Serial Sensor Overview**. Dashboards no
+reader uses any more are removed. They are rebuilt from this file on `start`,
+`startservices`, and `resetscripts`; changes saved in Grafana to a generated
+dashboard are replaced then, so use **Save as** for a custom copy.
+
+### [7] Files: `outputs` and `output_basename`
+
+`outputs: [csv]`, `[root]`, or `[csv, root]` chooses the saved file types (InfluxDB
+for Grafana is always written). `output_basename` is the file-name prefix in
+`data/csv/` and `data/root/`; `csv_rotate_hours` / `root_rotate_hours` start a new
+file after that many hours (`0` = never).
+
+### Applying a change
+
+```bash
+./dashboard.sh validate        # checks the file, without opening any port
+./dashboard.sh selftest        # parses each sample_line and writes test files
+./dashboard.sh resetscripts    # restarts the readers and rebuilds the dashboards
+```
+
+Grafana shows the new dashboards within about 30 seconds.
 
 ## Daily commands
 

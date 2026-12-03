@@ -1,0 +1,61 @@
+# The complete example from README.md ("A complete readers.yaml, explained").
+# Two devices, a tab separator, several graphs, plot: false, skip: true, and
+# two Grafana dashboards. The [n] markers match the explanations in README.md.
+# To use: cp examples/complete-example.yaml config/readers.yaml, set each port:,
+# then ./dashboard.sh validate, ./dashboard.sh selftest, ./dashboard.sh resetscripts
+
+defaults:
+  delimiter: comma                 # [2] separator unless a reader sets its own
+  baudrate: 115200
+  outputs: [csv, root]             # [7] files saved for every reader
+  measurement: arduino_data
+
+readers:
+  currentsensor:                   # [1] reader = one device on one serial port
+    enabled: true
+    port: /dev/ttyACM0
+    output_basename: current_data  # [7] file names: current_data_<time>.csv/.root
+    setup: currentsensor_setup
+    dashboard: Current monitoring  # [6] Grafana dashboard for this reader
+    delimiter: tab                 # [2] this device separates values with tabs
+    sample_line: "1.08\t0.00\t1.11\t3.32\t26.6\t0.25\t0"   # [3] 7 values, for validate/selftest only
+    sensors:
+      L2:                          # [4] sensor = a group of values in the line
+        enabled: true
+        title: Line 2              # [4] graph title
+        channels: 3
+        fields:                    # [3] one field per value, in line order
+          - {name: L2 U1, unit: A}                # value 1
+          - {name: L2 U2, unit: A}                # value 2
+          - {name: L2 U3, unit: A}                # value 3
+      L2T:
+        enabled: true
+        title: Line 2              # [4] same title as L2: same graph
+        channels: 1
+        fields:
+          - {name: L2 Total, unit: A}             # value 4
+      Rack:
+        enabled: true              # [4] its own graph, titled "Rack"
+        channels: 3
+        fields:
+          - {name: Temp, unit: C}                 # value 5
+          - {name: Vref, unit: V, plot: false}    # value 6  [5] saved to files, not in Grafana
+          - {name: spare, skip: true}             # value 7  [5] must be sent, ignored
+
+  scale:                           # [1] a second device on another port
+    enabled: true
+    port: /dev/ttyUSB0
+    baudrate: 9600
+    output_basename: scale_data
+    outputs: [csv]                 # [7] this reader saves CSV only
+    setup: scale_setup
+    dashboard: Scale               # [6] its own Grafana dashboard
+    sample_line: "12345,125.5"     # [2] default comma separator
+    sensors:
+      Scale:
+        enabled: true
+        title: Weight
+        channels: 2
+        fields:
+          - {name: raw, type: int, unit: count, plot: false}   # [5] file only
+          - {name: weight, unit: g}
