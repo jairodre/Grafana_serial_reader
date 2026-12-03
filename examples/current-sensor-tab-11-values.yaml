@@ -1,0 +1,67 @@
+# One current-sensor board on one port sending 11 tab-separated values per line:
+#   L2 U1  L2 U2  L2 U3  L2 Total  L3 U1  L3 U2  L3 U3  L3 Total  Temp  unused  unused
+# Grafana (Serial Sensor Overview) shows three graphs, each with its latest values:
+#   "Line 2" (L2 + L2T), "Line 3" (L3 + L3T), "Rack temperature".
+# The last two columns must be sent but are ignored (skip: true).
+# To use: cp examples/current-sensor-tab-11-values.yaml config/readers.yaml, set `port:` for your device,
+# then ./dashboard.sh validate, ./dashboard.sh selftest, ./dashboard.sh resetscripts
+
+defaults:
+  delimiter: comma   # comma, tab, semicolon, space, or auto
+  baudrate: 115200
+  outputs: [csv, root]
+  measurement: arduino_data
+  root_batch_size: 64
+  csv_rotate_hours: 24
+  root_rotate_hours: 24
+  device_reset_seconds: 2
+
+readers:
+  currentsensor:
+    enabled: true
+    port: /dev/ttyACM0
+    output_basename: current_data
+    setup: currentsensor_setup
+    delimiter: tab
+    sample_line: "1.088\t0.000\t1.112\t3.320\t0.000\t1.192\t0.000\t1.192\t26.6\t0\t0"
+    sensors:
+      L2:
+        enabled: true
+        title: Line 2
+        channels: 3
+        fields:
+          - {name: L2 U1, unit: A}
+          - {name: L2 U2, unit: A}
+          - {name: L2 U3, unit: A}
+      L2T:
+        enabled: true
+        title: Line 2          # same title as L2: drawn in the same graph
+        channels: 1
+        fields:
+          - {name: L2 Total, unit: A}
+      L3:
+        enabled: true
+        title: Line 3
+        channels: 3
+        fields:
+          - {name: L3 U1, unit: A}
+          - {name: L3 U2, unit: A}
+          - {name: L3 U3, unit: A}
+      L3T:
+        enabled: true
+        title: Line 3
+        channels: 1
+        fields:
+          - {name: L3 Total, unit: A}
+      TempRack:
+        enabled: true
+        title: Rack temperature
+        channels: 1
+        fields:
+          - {name: Temp, unit: C}
+      Extra:
+        enabled: true
+        channels: 2
+        fields:
+          - {name: unused1, skip: true}
+          - {name: unused2, skip: true}

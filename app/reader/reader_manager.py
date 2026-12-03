@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import re
 import signal
@@ -145,6 +146,8 @@ def validate_sensor_config(data: dict[str, Any], reader_name: str) -> None:
             raise ValueError(
                 f"Sensor '{sensor_name}' declares {declared} channels but defines {len(fields)} fields"
             )
+        if "title" in sensor and not (isinstance(sensor["title"], str) and sensor["title"].strip()):
+            raise ValueError(f"Sensor '{sensor_name}' title must be non-empty text")
         for index, field in enumerate(fields):
             if not isinstance(field, dict):
                 raise ValueError(f"Sensor '{sensor_name}' field {index} must be a mapping")
@@ -221,6 +224,7 @@ def load_specs(path: Path, project_root: Path) -> list[ReaderSpec]:
         raise ValueError("defaults must be a mapping")
     specs: list[ReaderSpec] = []
     slugs: set[str] = set()
+    dashboard_names: dict[str, str] = {}
     ports: set[str] = set()
     basenames: set[str] = set()
 
@@ -229,6 +233,12 @@ def load_specs(path: Path, project_root: Path) -> list[ReaderSpec]:
             continue
         merged = {**defaults, **raw}
         validate_sensor_config(merged, str(name))
+        board = reader_dashboard(merged, str(name))
+        if dashboard_names.setdefault(dashboard_uid(board), board) != board:
+            raise ValueError(
+                f"Dashboard names '{dashboard_names[dashboard_uid(board)]}' and '{board}' "
+                "are too similar for Grafana; use the same name or a clearly different one"
+            )
 
         legacy_rotate_hours = float(merged.get("rotate_hours", 24))
         spec = ReaderSpec(
@@ -303,12 +313,17 @@ def validate_specs(specs: list[ReaderSpec], check_ports: bool) -> None:
             raise ValueError(f"Reader '{spec.name}' has an invalid device_reset_seconds")
 
 
-def reader_arguments(spec: ReaderSpec, project_root: Path, stop_file: Path | None = None) -> list[str]:
+def reader_arguments(
+    spec: ReaderSpec,
+    project_root: Path,
+    stop_file: Path | None = None,
+    config_path: Path | None = None,
+) -> list[str]:
     arguments = [
         "--serial", spec.port,
         "--baudrate", str(spec.baudrate),
         "--file", spec.output_basename,
-        "--config", str((project_root / "config" / "readers.yaml").resolve()),
+        "--config", str((config_path or project_root / "config" / "readers.yaml").resolve()),
         "--reader", spec.name,
         "--data-dir", str((project_root / "data").resolve()),
         "--setup", spec.setup,
@@ -326,14 +341,14 @@ def reader_arguments(spec: ReaderSpec, project_root: Path, stop_file: Path | Non
 
 def reader_program(project_root: Path) -> list[str]:
     executable_name = "serial-reader.exe" if platform.system() == "Windows" else "serial-reader-macos"
-    packaged = project_root / "reader" / "bin" / executable_name
+    packaged = project_root / "app" / "reader" / "bin" / executable_name
     if packaged.is_file():
         return [str(packaged)]
     if getattr(sys, "frozen", False):
         raise FileNotFoundError(
             f"Packaged manager requires its companion executable: {packaged}"
         )
-    return [sys.executable, "-u", str(project_root / "reader" / "serial_reader.py")]
+    return [sys.executable, "-u", str(project_root / "app" / "reader" / "serial_reader.py")]
 
 
 def configure(path: Path, available_ports: list[str]) -> None:
@@ -426,8 +441,9 @@ def compose_overlay(specs: list[ReaderSpec]) -> str:
             },
             "devices": [f"{spec.port}:{spec.port}"],
             "volumes": [
-                "./data:/app/data",
-                "./config/readers.yaml:/app/readers.yaml:ro",
+                # Relative to app/, the folder of the base compose.yaml.
+                "../data:/app/data",
+                "../config/readers.yaml:/app/readers.yaml:ro",
             ],
             "command": [
                 "python", "/app/serial_reader.py",
@@ -451,13 +467,327 @@ def compose_overlay(specs: list[ReaderSpec]) -> str:
     return yaml.safe_dump({"services": services}, sort_keys=False)
 
 
-def run_self_tests(specs: list[ReaderSpec], project_root: Path) -> int:
+DEFAULT_DASHBOARD = "Serial Sensor Overview"
+DEFAULT_DASHBOARD_UID = "serial-sensor-overview"
+DEFAULT_DASHBOARD_FILE = "serial-overview.json"
+GENERATED_MARKER = "Generated from config/readers.yaml"
+DATASOURCE = {"type": "influxdb", "uid": "influxdb-main"}
+GRAFANA_UNITS = {
+    "a": "amp", "ma": "mamp", "v": "volt", "mv": "mvolt", "w": "watt", "kw": "kwatt",
+    "c": "celsius", "°c": "celsius", "f": "fahrenheit", "ohm": "ohm", "hz": "hertz",
+    "%": "percent", "percent": "percent", "pa": "pressurepa", "hpa": "pressurehpa",
+    "g": "massg", "kg": "masskg", "s": "s", "ms": "ms",
+}
+
+
+def reader_dashboard(merged: dict[str, Any], reader_name: str) -> str:
+    """Return the dashboard name a reader belongs to (default: Serial Sensor Overview)."""
+    value = merged.get("dashboard", DEFAULT_DASHBOARD)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Reader '{reader_name}' dashboard must be non-empty text")
+    return value.strip()
+
+
+def dashboard_uid(name: str) -> str:
+    """Stable Grafana UID for a dashboard name: 'Serial Sensor Overview' -> 'serial-sensor-overview'."""
+    uid = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:40].strip("-")
+    if not uid:
+        raise ValueError(f"Dashboard name {name!r} must contain letters or numbers")
+    return uid
+
+
+def dashboard_file_name(uid: str) -> str:
+    return DEFAULT_DASHBOARD_FILE if uid == DEFAULT_DASHBOARD_UID else f"serial-dashboard-{uid}.json"
+
+
+def flux_string(value: str) -> str:
+    """Quote text as a Flux string literal."""
+    escaped = (
+        value.replace("\\", "\\\\").replace('"', '\\"').replace("${", "\\${")
+        .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    )
+    return f'"{escaped}"'
+
+
+def grafana_unit(units: set[str]) -> str | None:
+    """Return a Grafana unit when every channel of a graph shares one unit."""
+    if len(units) != 1:
+        return None
+    unit = next(iter(units)).strip()
+    if not unit:
+        return None
+    return GRAFANA_UNITS.get(unit.lower(), f"suffix: {unit}")
+
+
+def dashboard_groups(path: Path) -> list[dict[str, Any]]:
+    """Return one entry per enabled reader, each with its graph groups in YAML order.
+
+    A graph holds the plotted channels of every enabled sensor of the reader that
+    shares the same ``title`` (default: the sensor name). Fields with
+    ``plot: false`` or ``skip: true`` are left out.
+    """
+    data = read_yaml(path)
+    defaults = data.get("defaults", {}) or {}
+    readers: list[dict[str, Any]] = []
+    for reader_name, raw in data["readers"].items():
+        if not isinstance(raw, dict) or not raw.get("enabled", False):
+            continue
+        merged = {**defaults, **raw}
+        groups: dict[str, dict[str, Any]] = {}
+        for sensor_name, sensor in merged.get("sensors", {}).items():
+            if not isinstance(sensor, dict) or not sensor.get("enabled", False):
+                continue
+            plotted = [
+                (str(field.get("name", f"CH{index}")), str(field.get("unit", "")))
+                for index, field in enumerate(sensor.get("fields", []))
+                if isinstance(field, dict)
+                and not field.get("skip", False)
+                and field.get("plot", True)
+            ]
+            if not plotted:
+                continue
+            title = str(sensor.get("title", sensor_name)).strip() or str(sensor_name)
+            group = groups.setdefault(title, {"title": title, "sensors": [], "units": set()})
+            group["sensors"].append((str(sensor_name), [name for name, _ in plotted]))
+            group["units"] |= {unit for _, unit in plotted}
+        readers.append(
+            {
+                "name": str(reader_name),
+                "dashboard": reader_dashboard(merged, str(reader_name)),
+                "setup": str(merged.get("setup", reader_name)),
+                "measurement": str(merged.get("measurement", "arduino_data")),
+                "port": str(merged.get("port", "")),
+                "groups": list(groups.values()),
+            }
+        )
+    return readers
+
+
+def group_query(reader: dict[str, Any], group: dict[str, Any], latest: bool) -> str:
+    sensor_filters = " or ".join(
+        f"(r.sensor == {flux_string(sensor)} and contains(value: r.channel, set: ["
+        + ", ".join(flux_string(channel) for channel in channels)
+        + "]))"
+        for sensor, channels in group["sensors"]
+    )
+    lines = [
+        "from(bucket: v.defaultBucket)",
+        "  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)",
+        f'  |> filter(fn: (r) => r._measurement == {flux_string(reader["measurement"])} and r._field == "value")',
+        f'  |> filter(fn: (r) => r.setup == {flux_string(reader["setup"])})',
+        f"  |> filter(fn: (r) => {sensor_filters})",
+    ]
+    if latest:
+        lines.append("  |> last()")
+    else:
+        lines.append("  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)")
+    lines.append('  |> yield(name: "series")')
+    return "\n".join(lines)
+
+
+def build_dashboard(title: str, readers: list[dict[str, Any]]) -> dict[str, Any]:
+    """Build one Grafana dashboard: a section per reader, and per graph group a
+    time-series graph with a latest-values panel beside it."""
+    display_name = "${__field.labels.sensor}/${__field.labels.channel}"
+    panels: list[dict[str, Any]] = []
+    next_id = 1
+    y = 0
+
+    def new_id() -> int:
+        nonlocal next_id
+        next_id += 1
+        return next_id - 1
+
+    for reader in readers:
+        panels.append(
+            {
+                "type": "row",
+                "id": new_id(),
+                "title": f"{reader['name']} ({reader['port']})",
+                "collapsed": False,
+                "gridPos": {"h": 1, "w": 24, "x": 0, "y": y},
+                "panels": [],
+            }
+        )
+        y += 1
+        for group in reader["groups"]:
+            unit = grafana_unit(group["units"])
+            defaults: dict[str, Any] = {"displayName": display_name}
+            if unit:
+                defaults["unit"] = unit
+            panels.append(
+                {
+                    "type": "timeseries",
+                    "id": new_id(),
+                    "title": group["title"],
+                    "datasource": DATASOURCE,
+                    "gridPos": {"h": 9, "w": 18, "x": 0, "y": y},
+                    "fieldConfig": {
+                        "defaults": {
+                            **defaults,
+                            "custom": {"drawStyle": "line", "lineInterpolation": "linear",
+                                       "lineWidth": 1, "showPoints": "auto"},
+                        },
+                        "overrides": [],
+                    },
+                    "options": {
+                        "legend": {"calcs": [], "displayMode": "list", "placement": "bottom",
+                                   "showLegend": True},
+                        "tooltip": {"mode": "multi", "sort": "none"},
+                    },
+                    "targets": [{"datasource": DATASOURCE, "refId": "A",
+                                 "query": group_query(reader, group, latest=False)}],
+                }
+            )
+            panels.append(
+                {
+                    "type": "stat",
+                    "id": new_id(),
+                    "title": f"{group['title']} - latest",
+                    "datasource": DATASOURCE,
+                    "gridPos": {"h": 9, "w": 6, "x": 18, "y": y},
+                    "fieldConfig": {
+                        "defaults": {**defaults, "color": {"mode": "fixed", "fixedColor": "text"}},
+                        "overrides": [],
+                    },
+                    "options": {
+                        "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": False},
+                        "orientation": "horizontal",
+                        "textMode": "value_and_name",
+                        "colorMode": "none",
+                        "graphMode": "none",
+                        "justifyMode": "auto",
+                        "wideLayout": True,
+                        "showPercentChange": False,
+                    },
+                    "targets": [{"datasource": DATASOURCE, "refId": "A",
+                                 "query": group_query(reader, group, latest=True)}],
+                }
+            )
+            y += 9
+
+    setups = sorted({reader["setup"] for reader in readers})
+    setup_filter = " or ".join(f"r.setup == {flux_string(setup)}" for setup in setups)
+    all_channels_query = "\n".join([
+        "from(bucket: v.defaultBucket)",
+        "  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)",
+        f'  |> filter(fn: (r) => r._field == "value" and ({setup_filter}))',
+        "  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)",
+        '  |> yield(name: "series")',
+    ])
+    panels.append(
+        {
+            "type": "row",
+            "id": new_id(),
+            "title": "All stored channels of these readers (includes old or renamed ones)",
+            "collapsed": True,
+            "gridPos": {"h": 1, "w": 24, "x": 0, "y": y},
+            "panels": [
+                {
+                    "type": "timeseries",
+                    "id": new_id(),
+                    "title": "All stored channels",
+                    "datasource": DATASOURCE,
+                    "gridPos": {"h": 12, "w": 24, "x": 0, "y": y + 1},
+                    "fieldConfig": {
+                        "defaults": {
+                            "displayName": "${__field.labels.setup}/" + display_name,
+                            "custom": {"drawStyle": "line", "lineWidth": 1, "showPoints": "auto"},
+                        },
+                        "overrides": [],
+                    },
+                    "options": {
+                        "legend": {"calcs": [], "displayMode": "list", "placement": "bottom",
+                                   "showLegend": True},
+                        "tooltip": {"mode": "multi", "sort": "none"},
+                    },
+                    "targets": [{"datasource": DATASOURCE, "refId": "A", "query": all_channels_query}],
+                }
+            ],
+        }
+    )
+
+    return {
+        "annotations": {"list": []},
+        "description": f"{GENERATED_MARKER} by the launcher on start, startservices, and "
+                       "resetscripts. Edits saved in Grafana are replaced on the next change; "
+                       "use Save as for a custom copy.",
+        "editable": True,
+        "fiscalYearStartMonth": 0,
+        "graphTooltip": 1,
+        "id": None,
+        "links": [],
+        "panels": panels,
+        "refresh": "5s",
+        "schemaVersion": 41,
+        "tags": ["serial", "influxdb", "generated"],
+        "templating": {"list": []},
+        "time": {"from": "now-30m", "to": "now"},
+        "timepicker": {},
+        "timezone": "browser",
+        "title": title,
+        "uid": dashboard_uid(title),
+        "version": 1,
+    }
+
+
+def build_dashboards(path: Path) -> dict[str, dict[str, Any]]:
+    """Return {uid: dashboard}, one dashboard per reader `dashboard` name, in YAML order."""
+    by_name: dict[str, list[dict[str, Any]]] = {}
+    for reader in dashboard_groups(path):
+        by_name.setdefault(reader["dashboard"], []).append(reader)
+    return {dashboard_uid(name): build_dashboard(name, readers) for name, readers in by_name.items()}
+
+
+def is_generated_dashboard(path: Path) -> bool:
+    """True for dashboard files this generator owns (never for hand-made JSON files)."""
+    try:
+        board = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(board, dict):
+        return False
+    if str(board.get("description", "")).startswith(GENERATED_MARKER):
+        return True
+    # The shipped starter dashboard of earlier versions had no marker.
+    return path.name == DEFAULT_DASHBOARD_FILE and board.get("uid") == DEFAULT_DASHBOARD_UID
+
+
+def write_dashboards(config_path: Path, directory: Path) -> dict[str, list[str]]:
+    """Write every generated dashboard into `directory`, only when changed, and
+    delete generated dashboard files that no reader uses any more."""
+    boards = build_dashboards(config_path)
+    directory.mkdir(parents=True, exist_ok=True)
+    result: dict[str, list[str]] = {"updated": [], "unchanged": [], "removed": []}
+    wanted: set[Path] = set()
+    for uid, board in boards.items():
+        target = directory / dashboard_file_name(uid)
+        wanted.add(target)
+        label = f"{board['title']} ({target.name})"
+        content = json.dumps(board, indent=2, ensure_ascii=False) + "\n"
+        if target.is_file() and target.read_text(encoding="utf-8") == content:
+            result["unchanged"].append(label)
+            continue
+        temporary = target.with_name(target.name + ".tmp")
+        temporary.write_text(content, encoding="utf-8")
+        temporary.replace(target)
+        result["updated"].append(label)
+    for path in sorted(directory.glob("*.json")):
+        if path not in wanted and is_generated_dashboard(path):
+            path.unlink()
+            result["removed"].append(path.name)
+    return result
+
+
+def run_self_tests(
+    specs: list[ReaderSpec], project_root: Path, config_path: Path | None = None
+) -> int:
     with tempfile.TemporaryDirectory(prefix="lab-dashboard-self-test-") as temporary:
         for spec in specs:
             print(f"Self-testing {spec.name}...")
             command = [
                 *reader_program(project_root), "--self-test",
-                "--config", str((project_root / "config" / "readers.yaml").resolve()),
+                "--config", str((config_path or project_root / "config" / "readers.yaml").resolve()),
                 "--reader", spec.name,
                 "--data-dir", temporary,
                 "--outputs", ",".join(spec.outputs),
@@ -470,9 +800,12 @@ def run_self_tests(specs: list[ReaderSpec], project_root: Path) -> int:
 
 
 def run_manager(
-    specs: list[ReaderSpec], project_root: Path, manager_stop_file: Path | None = None
+    specs: list[ReaderSpec],
+    project_root: Path,
+    manager_stop_file: Path | None = None,
+    config_path: Path | None = None,
 ) -> int:
-    stop_dir = project_root / "logs" / "stop-files"
+    stop_dir = project_root / "app" / "runtime" / "stop-files"
     stop_dir.mkdir(parents=True, exist_ok=True)
     processes: dict[str, subprocess.Popen[Any]] = {}
     stop_files: dict[str, Path] = {}
@@ -481,7 +814,10 @@ def run_manager(
         stop_file = stop_dir / f"{spec.slug}.stop"
         stop_file.unlink(missing_ok=True)
         stop_files[spec.name] = stop_file
-        command = [*reader_program(project_root), *reader_arguments(spec, project_root, stop_file)]
+        command = [
+            *reader_program(project_root),
+            *reader_arguments(spec, project_root, stop_file, config_path),
+        ]
         print(f"[manager] starting {spec.name}: {spec.port} @ {spec.baudrate}", flush=True)
         return subprocess.Popen(command, cwd=project_root)
 
@@ -536,6 +872,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--print-ports", action="store_true")
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--run", action="store_true")
+    parser.add_argument(
+        "--write-dashboards",
+        type=Path,
+        default=None,
+        help="Write the Grafana dashboards generated from readers.yaml into this directory",
+    )
     parser.add_argument("--manager-stop-file", type=Path, default=None)
     return parser
 
@@ -559,6 +901,12 @@ def main() -> int:
                     f"outputs={','.join(spec.outputs)}"
                 )
             return 0
+        if args.write_dashboards:
+            result = write_dashboards(config_path, args.write_dashboards.resolve())
+            for state in ("updated", "unchanged", "removed"):
+                for label in result[state]:
+                    print(f"Dashboard {state}: {label}")
+            return 0
         if args.print_compose:
             print(compose_overlay(specs), end="")
             return 0
@@ -567,11 +915,12 @@ def main() -> int:
                 print(spec.port)
             return 0
         if args.self_test:
-            return run_self_tests(specs, project_root)
+            return run_self_tests(specs, project_root, config_path)
         if args.run:
-            return run_manager(specs, project_root, args.manager_stop_file)
+            return run_manager(specs, project_root, args.manager_stop_file, config_path)
         raise ValueError(
-            "Select --validate, --configure, --print-compose, --print-ports, --self-test, or --run"
+            "Select --validate, --configure, --print-compose, --print-ports, --self-test, "
+            "--write-dashboards, or --run"
         )
     except Exception as error:
         print(f"FATAL: {error}", file=sys.stderr)

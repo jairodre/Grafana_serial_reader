@@ -1,19 +1,31 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+# Project layout:
+#   dashboard.sh / dashboard.ps1   launchers (this file)
+#   config/readers.yaml            the one file users edit
+#   examples/                      copy-from examples; readers.starter.yaml is the reset template
+#   data/                          CSV/ROOT output
+#   app/                           code, Compose, Grafana files, tools, tests
+#   app/runtime/                   everything the launcher creates (venv, logs, PID, generated files)
+PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+APP_DIR="$PROJECT_DIR/app"
+RUNTIME_DIR="$APP_DIR/runtime"
+READER_DIR="$APP_DIR/reader"
 ENV_FILE="$PROJECT_DIR/.env"
-BASE_COMPOSE="$PROJECT_DIR/compose.yaml"
-GENERATED_COMPOSE="$PROJECT_DIR/config/generated.linux.yaml"
+ENV_TEMPLATE="$PROJECT_DIR/examples/env.example"
+BASE_COMPOSE="$APP_DIR/compose.yaml"
+GENERATED_COMPOSE="$RUNTIME_DIR/generated.linux.yaml"
 READERS_CONFIG="$PROJECT_DIR/config/readers.yaml"
-READERS_TEMPLATE="$PROJECT_DIR/config/readers.example.yaml"
-PID_FILE="$PROJECT_DIR/reader/reader.pid"
-MANAGER_LOG="$PROJECT_DIR/logs/reader-manager.log"
-VENV_DIR="$PROJECT_DIR/.venv"
+READERS_TEMPLATE="$PROJECT_DIR/examples/readers.starter.yaml"
+DASHBOARD_DIR="$APP_DIR/grafana/dashboards"
+PID_FILE="$RUNTIME_DIR/reader.pid"
+MANAGER_LOG="$RUNTIME_DIR/logs/reader-manager.log"
+VENV_DIR="$RUNTIME_DIR/venv"
 READER_IMAGE="lab-dashboard-reader:local"
 OS="$(uname -s)"
 cd "$PROJECT_DIR"
+mkdir -p "$RUNTIME_DIR/logs"
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -102,7 +114,7 @@ compose_linux() { docker compose --env-file "$ENV_FILE" -f "$BASE_COMPOSE" -f "$
 
 build_reader_image() {
     require_docker
-    docker build --tag "$READER_IMAGE" "$PROJECT_DIR/reader"
+    docker build --tag "$READER_IMAGE" "$READER_DIR"
 }
 
 host_ports() {
@@ -118,17 +130,17 @@ host_ports() {
 }
 
 prepare_host_python() {
-    if [[ -x "$PROJECT_DIR/reader/bin/reader-manager-macos" && -x "$PROJECT_DIR/reader/bin/serial-reader-macos" ]]; then return; fi
-    have python3 || die "Python 3.10+ is required unless packaged macOS readers are in reader/bin."
+    if [[ -x "$READER_DIR/bin/reader-manager-macos" && -x "$READER_DIR/bin/serial-reader-macos" ]]; then return; fi
+    have python3 || die "Python 3.10+ is required unless packaged macOS readers are in app/reader/bin."
     [[ -d "$VENV_DIR" ]] || python3 -m venv "$VENV_DIR"
-    "$VENV_DIR/bin/python" -m pip install --disable-pip-version-check --requirement reader/requirements.txt
+    "$VENV_DIR/bin/python" -m pip install --disable-pip-version-check --requirement "$READER_DIR/requirements.txt"
 }
 
 manager_command() {
-    if [[ -x "$PROJECT_DIR/reader/bin/reader-manager-macos" && -x "$PROJECT_DIR/reader/bin/serial-reader-macos" ]]; then
-        printf '%s\n' "$PROJECT_DIR/reader/bin/reader-manager-macos"
+    if [[ -x "$READER_DIR/bin/reader-manager-macos" && -x "$READER_DIR/bin/serial-reader-macos" ]]; then
+        printf '%s\n' "$READER_DIR/bin/reader-manager-macos"
     else
-        printf '%s\n' "$VENV_DIR/bin/python" "$PROJECT_DIR/reader/reader_manager.py"
+        printf '%s\n' "$VENV_DIR/bin/python" "$READER_DIR/reader_manager.py"
     fi
 }
 
@@ -144,7 +156,7 @@ configure_readers() {
         local manager=(); while IFS= read -r line; do manager+=("$line"); done < <(manager_command)
         "${manager[@]}" --config "$READERS_CONFIG" --project-root "$PROJECT_DIR" --configure "${port_args[@]}"
     else
-        die "Use scripts/dashboard.ps1 on Windows."
+        die "Use dashboard.ps1 on Windows."
     fi
 }
 
@@ -163,6 +175,31 @@ generate_linux_compose() {
         [[ -e "$port" ]] || die "Configured serial port does not exist: $port. Run '$0 configure'."
         [[ -r "$port" && -w "$port" ]] || die "No read/write access to $port. Add your user to dialout and log in again."
     done
+    # The overlay's ../data and ../config paths are relative to app/ (the folder of
+    # the first Compose file). Refuse to start if Compose resolved them inside app/.
+    if compose_linux config 2>/dev/null | grep -Fq "source: $APP_DIR/data"; then
+        die "Docker Compose resolved the reader data folder to $APP_DIR/data instead of $PROJECT_DIR/data; nothing was started."
+    fi
+}
+
+# Rebuild the Grafana dashboards from readers.yaml: one dashboard per reader
+# `dashboard:` name, one graph + latest values per sensor or shared sensor title.
+# Generated dashboards no reader uses any more are removed. Grafana reloads the
+# files within ~30 seconds. A failure only warns, so services and readers still start.
+update_dashboard() {
+    (
+        if [[ "$OS" == "Linux" ]]; then
+            build_reader_image >/dev/null
+            docker run --rm --user "$(id -u):$(id -g)" -v "$PROJECT_DIR:/project" -w /project "$READER_IMAGE" \
+                python /app/reader_manager.py --config /project/config/readers.yaml --project-root /project \
+                --write-dashboards /project/app/grafana/dashboards
+        else
+            prepare_host_python >/dev/null
+            local manager=(); while IFS= read -r line; do manager+=("$line"); done < <(manager_command)
+            "${manager[@]}" --config "$READERS_CONFIG" --project-root "$PROJECT_DIR" \
+                --write-dashboards "$DASHBOARD_DIR"
+        fi
+    ) || echo "WARNING: Grafana dashboards were not updated from readers.yaml; the previous ones are kept."
 }
 
 wait_influx() {
@@ -202,6 +239,7 @@ stop_host_manager() {
 
 start_all() {
     require_docker; load_env
+    update_dashboard
     if [[ "$OS" == "Linux" ]]; then
         generate_linux_compose
         compose_linux config >/dev/null
@@ -211,7 +249,7 @@ start_all() {
         compose_base up -d --remove-orphans
         wait_influx
         start_host_manager
-    else die "Use scripts/dashboard.ps1 on Windows."; fi
+    else die "Use dashboard.ps1 on Windows."; fi
     echo "Grafana:  http://localhost:3000"
     echo "InfluxDB: http://localhost:8086"
     echo "Run '$0 status' to see every reader instance."
@@ -226,6 +264,7 @@ stop_all() {
 
 start_services() {
     require_docker; load_env
+    update_dashboard
     compose_base config >/dev/null
     compose_base up -d influxdb grafana
     wait_influx
@@ -272,6 +311,7 @@ validate_readers() {
 
 reset_readers() {
     load_env
+    update_dashboard
     if [[ "$OS" == "Linux" ]]; then
         generate_linux_compose
         local services=()
@@ -348,7 +388,8 @@ WARNING: freshinstall removes:
   - all InfluxDB and Grafana volumes/data;
   - .env credentials and generated Compose state;
   - config/readers.yaml customizations;
-  - launcher logs, PID files, and managed virtual environments.
+  - everything under app/runtime/: launcher logs, PID files, generated files,
+    and managed virtual environments.
 
 It preserves only local acquisition files under:
   $PROJECT_DIR/data/
@@ -365,7 +406,7 @@ EOF
         stop_host_manager
     fi
 
-    local cleanup_env="$PROJECT_DIR/config/env.example"
+    local cleanup_env="$ENV_TEMPLATE"
     [[ -s "$ENV_FILE" ]] && cleanup_env="$ENV_FILE"
     local compose_command=(
         docker compose
@@ -401,24 +442,26 @@ EOF
     docker network rm lab-dashboard_default >/dev/null 2>&1 || true
     docker image rm "$READER_IMAGE" >/dev/null 2>&1 || true
 
-    rm -f \
-        "$ENV_FILE" \
-        "$GENERATED_COMPOSE" \
-        "$PID_FILE" \
-        "$PROJECT_DIR/reader/manager.stop"
+    rm -f "$ENV_FILE"
+    # Everything the launcher created lives in app/runtime/ (keep its .gitkeep).
+    find "$RUNTIME_DIR" -mindepth 1 ! -name .gitkeep -exec rm -rf {} +
+    # Leftovers from the earlier layout (scripts/, logs/, .venv at the top level).
     rm -rf \
-        "$VENV_DIR" \
+        "$PROJECT_DIR/.venv" \
         "$PROJECT_DIR/.build-venv" \
         "$PROJECT_DIR/build" \
         "$PROJECT_DIR/dist" \
-        "$PROJECT_DIR/logs"
+        "$PROJECT_DIR/logs" \
+        "$PROJECT_DIR/config/generated.linux.yaml" \
+        "$PROJECT_DIR/reader/reader.pid" \
+        "$PROJECT_DIR/reader/manager.stop"
     find "$PROJECT_DIR" -maxdepth 1 -type f -name '*.spec' -delete
 
     mkdir -p \
-        "$PROJECT_DIR/logs" \
+        "$RUNTIME_DIR/logs" \
         "$PROJECT_DIR/data/csv" \
         "$PROJECT_DIR/data/root"
-    touch "$PROJECT_DIR/logs/.gitkeep"
+    touch "$RUNTIME_DIR/.gitkeep"
     cp "$READERS_TEMPLATE" "$READERS_CONFIG"
     init_env
 
@@ -445,7 +488,7 @@ Usage: $0 {init|configure|validate|startservices|start|stop|restartall|resetscri
   start         start databases plus every enabled reader
   stop          stop everything without deleting data
   restartall    stop and start the complete stack
-  resetscripts  restart/rebuild only enabled readers
+  resetscripts  restart/rebuild only enabled readers and refresh the Grafana dashboards
   logs          follow all reader logs
   alllogs       follow reader, InfluxDB, and Grafana logs
   status        show databases and every reader instance

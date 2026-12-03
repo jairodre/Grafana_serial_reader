@@ -1,0 +1,30 @@
+# Private: InfluxDB/Grafana passwords and token (back it up, never commit it)
+.env
+
+# Created by the launcher: Python environments, generated Docker file, logs, PID/stop files
+app/runtime/*
+!app/runtime/.gitkeep
+
+# Your acquisition output (CSV/ROOT); keep only the empty folders
+data/*
+!data/csv/
+!data/root/
+data/csv/*
+data/root/*
+!data/csv/.gitkeep
+!data/root/.gitkeep
+data.sd-before-external/
+
+# Dashboards generated for extra `dashboard:` names (serial-overview.json stays tracked)
+app/grafana/dashboards/serial-dashboard-*.json
+
+# Packaged readers and PyInstaller leftovers
+app/reader/bin/
+build/
+dist/
+*.spec
+
+# Python and editor clutter
+__pycache__/
+*.pyc
+.DS_Store

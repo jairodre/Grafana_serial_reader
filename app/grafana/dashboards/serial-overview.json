@@ -1,0 +1,207 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "description": "Generated from config/readers.yaml by the launcher on start, startservices, and resetscripts. Edits saved in Grafana are replaced on the next change; use Save as for a custom copy.",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "type": "row",
+      "id": 1,
+      "title": "rtd (/dev/ttyACM0)",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "id": 2,
+      "title": "RTD1",
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influxdb-main"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 18,
+        "x": 0,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "displayName": "${__field.labels.sensor}/${__field.labels.channel}",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "showPoints": "auto"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb-main"
+          },
+          "refId": "A",
+          "query": "from(bucket: v.defaultBucket)\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"arduino_data\" and r._field == \"value\")\n  |> filter(fn: (r) => r.setup == \"rtd_setup\")\n  |> filter(fn: (r) => (r.sensor == \"RTD1\" and contains(value: r.channel, set: [\"raw\", \"ratio\", \"R_rtd_ohm\", \"T_raw_C\", \"T_raw_kal_C\", \"T_cal_C\", \"T_cal_kal_C\", \"fault_decimal\"])))\n  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)\n  |> yield(name: \"series\")"
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "id": 3,
+      "title": "RTD1 - latest",
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influxdb-main"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 6,
+        "x": 18,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "displayName": "${__field.labels.sensor}/${__field.labels.channel}",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "horizontal",
+        "textMode": "value_and_name",
+        "colorMode": "none",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "wideLayout": true,
+        "showPercentChange": false
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb-main"
+          },
+          "refId": "A",
+          "query": "from(bucket: v.defaultBucket)\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"arduino_data\" and r._field == \"value\")\n  |> filter(fn: (r) => r.setup == \"rtd_setup\")\n  |> filter(fn: (r) => (r.sensor == \"RTD1\" and contains(value: r.channel, set: [\"raw\", \"ratio\", \"R_rtd_ohm\", \"T_raw_C\", \"T_raw_kal_C\", \"T_cal_C\", \"T_cal_kal_C\", \"fault_decimal\"])))\n  |> last()\n  |> yield(name: \"series\")"
+        }
+      ]
+    },
+    {
+      "type": "row",
+      "id": 4,
+      "title": "All stored channels of these readers (includes old or renamed ones)",
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 10
+      },
+      "panels": [
+        {
+          "type": "timeseries",
+          "id": 5,
+          "title": "All stored channels",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb-main"
+          },
+          "gridPos": {
+            "h": 12,
+            "w": 24,
+            "x": 0,
+            "y": 11
+          },
+          "fieldConfig": {
+            "defaults": {
+              "displayName": "${__field.labels.setup}/${__field.labels.sensor}/${__field.labels.channel}",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "showPoints": "auto"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "none"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "influxdb",
+                "uid": "influxdb-main"
+              },
+              "refId": "A",
+              "query": "from(bucket: v.defaultBucket)\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._field == \"value\" and (r.setup == \"rtd_setup\"))\n  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)\n  |> yield(name: \"series\")"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "refresh": "5s",
+  "schemaVersion": 41,
+  "tags": [
+    "serial",
+    "influxdb",
+    "generated"
+  ],
+  "templating": {
+    "list": []
+  },
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "Serial Sensor Overview",
+  "uid": "serial-sensor-overview",
+  "version": 1
+}

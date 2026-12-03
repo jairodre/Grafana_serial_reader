@@ -1,0 +1,55 @@
+# Two devices on two ports, each on its own Grafana dashboard:
+#   Dashboards -> Serial Sensors -> Current monitoring   (currentsensor)
+#   Dashboards -> Serial Sensors -> Scale                (scale)
+# Each port runs as its own reader. Readers with the same `dashboard:` name
+# would share one dashboard, each as its own section.
+# To use: cp examples/two-devices-two-dashboards.yaml config/readers.yaml, set `port:` for your device,
+# then ./dashboard.sh validate, ./dashboard.sh selftest, ./dashboard.sh resetscripts
+
+defaults:
+  delimiter: comma   # comma, tab, semicolon, space, or auto
+  baudrate: 115200
+  outputs: [csv, root]
+  measurement: arduino_data
+  root_batch_size: 64
+  csv_rotate_hours: 24
+  root_rotate_hours: 24
+  device_reset_seconds: 2
+
+readers:
+  currentsensor:
+    enabled: true
+    dashboard: Current monitoring
+    port: /dev/ttyACM0
+    output_basename: current_data
+    setup: currentsensor_setup
+    delimiter: tab
+    sample_line: "1.088\t0.000\t1.112\t3.320"
+    sensors:
+      L2:
+        enabled: true
+        title: Line 2
+        channels: 4
+        fields:
+          - {name: L2 U1, unit: A}
+          - {name: L2 U2, unit: A}
+          - {name: L2 U3, unit: A}
+          - {name: L2 Total, unit: A}
+
+  scale:
+    enabled: true
+    dashboard: Scale
+    port: /dev/ttyUSB0
+    baudrate: 9600
+    output_basename: scale_data
+    outputs: [csv]
+    setup: scale_setup
+    sample_line: "12345,125.5"
+    sensors:
+      Scale:
+        enabled: true
+        title: Weight
+        channels: 2
+        fields:
+          - {name: raw, type: int, unit: count, plot: false}
+          - {name: weight, unit: g}

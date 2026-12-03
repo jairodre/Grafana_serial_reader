@@ -3,8 +3,9 @@
 # This script removes only the data symbolic link; it never removes files on the drive.
 set -euo pipefail
 
+# This script lives in app/tools/; the project folder is two levels up.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 DATA_LINK="$PROJECT_DIR/data"
 SD_BACKUP="$PROJECT_DIR/data.sd-before-external"
 
@@ -19,7 +20,7 @@ die() {
 if command -v docker >/dev/null 2>&1 && docker version >/dev/null 2>&1; then
     running_readers="$(docker ps --filter 'label=lab-dashboard.reader=true' --format '{{.Names}}')"
     [[ -z "$running_readers" ]] || die \
-        "Serial reader containers are still running: $running_readers. Run './scripts/dashboard.sh stop' first."
+        "Serial reader containers are still running: $running_readers. Run './dashboard.sh stop' first."
 fi
 
 TARGET="$(readlink "$DATA_LINK")"

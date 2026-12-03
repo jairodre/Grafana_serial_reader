@@ -1,3 +1,7 @@
+# config/readers.yaml: the one file you edit to describe your serial devices.
+# Starting point: examples/readers.starter.yaml (freshinstall resets to it).
+# More ready-to-copy setups: see examples/README.md.
+#
 defaults:
   delimiter: comma   # comma, tab, semicolon, space, or auto
   baudrate: 115200
@@ -13,6 +17,10 @@ defaults:
 #   - {name: dbg, unit: V, plot: false}    saved to CSV/ROOT, not sent to Grafana
 #   - {name: spare, skip: true}            must be in the line, but is ignored
 # A sensor with enabled: false skips all of its columns (they must still be in the line).
+# Each sensor gets its own Grafana graph; add `title: My graph` to a sensor to name it,
+# and give several sensors the same title to draw them in one graph.
+# Add `dashboard: Name` to a reader (or under defaults) to put its graphs on their own
+# Grafana dashboard; readers without it go to "Serial Sensor Overview".
 # delimiter can also be set per reader; write tabs in sample_line as \t inside quotes.
 readers:
   rtd:

@@ -732,6 +732,12 @@ def self_test(args: argparse.Namespace) -> int:
     return 0
 
 
+def default_project_dir() -> Path:
+    """Project folder when run from source (app/reader/serial_reader.py); defaults only."""
+    here = Path(__file__).resolve()
+    return here.parents[2] if len(here.parents) > 2 else here.parent
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Flat numeric-line serial logger with CSV, ROOT, and InfluxDB outputs"
@@ -742,10 +748,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--bucket", default=None)
     parser.add_argument(
         "--config",
-        default=str(Path(__file__).resolve().parent.parent / "config" / "readers.yaml"),
+        default=str(default_project_dir() / "config" / "readers.yaml"),
     )
     parser.add_argument("--reader", help="Reader name inside config/readers.yaml")
-    parser.add_argument("--data-dir", default=str(Path(__file__).resolve().parent.parent / "data"))
+    parser.add_argument("--data-dir", default=str(default_project_dir() / "data"))
     parser.add_argument("--setup", default="lab")
     parser.add_argument("--measurement", default="arduino_data")
     parser.add_argument(

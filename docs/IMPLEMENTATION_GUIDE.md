@@ -149,7 +149,7 @@ docker run --rm hello-world
 python3 --version
 ```
 
-The launcher creates an isolated `.venv`; do not install project packages
+The launcher creates an isolated `app/runtime/venv`; do not install project packages
 globally.
 
 ## D. Install Windows prerequisites
@@ -169,7 +169,7 @@ wsl --version
 4. Use the WSL 2 backend and Linux-container mode; wait for the engine.
 5. Install Python 3.10+ from [python.org](https://www.python.org/downloads/windows/)
    and select **Add python.exe to PATH**, unless packaged reader executables are
-   already under `reader\bin`.
+   already under `app\reader\bin`.
 
 Verify in ordinary PowerShell:
 
@@ -188,7 +188,7 @@ Linux, Raspberry Pi, or macOS:
 ```bash
 unzip lab-dashboard.zip
 cd lab-dashboard
-chmod +x scripts/*.sh scripts/tools/*.sh
+chmod +x dashboard.sh app/tools/*.sh
 ```
 
 Or:
@@ -196,7 +196,7 @@ Or:
 ```bash
 tar -xzf lab-dashboard.tar.gz
 cd lab-dashboard
-chmod +x scripts/*.sh scripts/tools/*.sh
+chmod +x dashboard.sh app/tools/*.sh
 ```
 
 Windows PowerShell:
@@ -214,42 +214,42 @@ Run all later commands from the extracted project folder.
 Linux, Raspberry Pi, or macOS:
 
 ```bash
-./scripts/dashboard.sh init
-./scripts/dashboard.sh configure
-./scripts/dashboard.sh validate
-./scripts/dashboard.sh selftest
-./scripts/dashboard.sh startservices
-./scripts/dashboard.sh status
+./dashboard.sh init
+./dashboard.sh configure
+./dashboard.sh validate
+./dashboard.sh selftest
+./dashboard.sh startservices
+./dashboard.sh status
 ```
 
 At this point InfluxDB and Grafana can be checked without serial hardware. Open
 `http://localhost:8086` and `http://localhost:3000`; obtain credentials with:
 
 ```bash
-./scripts/dashboard.sh credentials
+./dashboard.sh credentials
 ```
 
 Then stop the service-only test, connect hardware, and start everything:
 
 ```bash
-./scripts/dashboard.sh stop
-./scripts/dashboard.sh start
-./scripts/dashboard.sh logs
+./dashboard.sh stop
+./dashboard.sh start
+./dashboard.sh logs
 ```
 
 Windows uses the same command names through PowerShell:
 
 ```powershell
-.\scripts\dashboard.ps1 init
-.\scripts\dashboard.ps1 configure
-.\scripts\dashboard.ps1 validate
-.\scripts\dashboard.ps1 selftest
-.\scripts\dashboard.ps1 startservices
-.\scripts\dashboard.ps1 status
-.\scripts\dashboard.ps1 credentials
-.\scripts\dashboard.ps1 stop
-.\scripts\dashboard.ps1 start
-.\scripts\dashboard.ps1 logs
+.\dashboard.ps1 init
+.\dashboard.ps1 configure
+.\dashboard.ps1 validate
+.\dashboard.ps1 selftest
+.\dashboard.ps1 startservices
+.\dashboard.ps1 status
+.\dashboard.ps1 credentials
+.\dashboard.ps1 stop
+.\dashboard.ps1 start
+.\dashboard.ps1 logs
 ```
 
 `configure` edits the one live `config/readers.yaml`. It selects enabled
@@ -321,52 +321,81 @@ Everything else is code, generated state, a template, or documentation.
 
 | File/path | Why it exists | What to do instead |
 |---|---|---|
-| `config/generated.linux.yaml` | Generated reader-container overlay for Linux/Raspberry Pi | Edit `config/readers.yaml`, then run `resetscripts` or `start` |
-| `config/readers.example.yaml` | Clean template used only by `freshinstall` | Edit `config/readers.yaml` |
+| `app/runtime/generated.linux.yaml` | Generated reader-container overlay for Linux/Raspberry Pi | Edit `config/readers.yaml`, then run `resetscripts` or `start` |
+| `examples/` | Ready-to-copy setups; `readers.starter.yaml` is also the `freshinstall` template; nothing here is loaded | Copy a file to `config/readers.yaml`, then edit that |
+| `app/runtime/` | Everything the launcher creates: Python environment, logs, PID/stop files, generated reader overlay | Nothing; `freshinstall` empties it |
 | `data/` | Output data, not configuration | Copy/archive files; do not hand-edit an open file |
 | Docker volumes | InfluxDB/Grafana state outside the project folder | Use the launcher’s `stop`, `wipedatabase`, or `freshinstall` commands deliberately |
-| `reader/bin/` | Optional packaged macOS/Windows programs | Rebuild with the packager only when Python code changes |
+| `app/reader/bin/` | Optional packaged macOS/Windows programs | Rebuild with the packager only when Python code changes |
 
 ---
 
 ## 3. The project tree
 
+The folders are arranged by what you do with them:
+
 ```text
 lab-dashboard/
-├── README.md                         quick install/use guide
-├── compose.yaml                      base Docker services: InfluxDB + Grafana
-├── .env                              generated secrets; not committed or shared casually
-├── config/
-│   ├── readers.yaml                  active reader configuration: edit this
-│   ├── readers.example.yaml          pristine template for freshinstall
-│   ├── env.example                   public shape of .env, without real secrets
-│   └── generated.linux.yaml          generated reader services; do not edit
-├── reader/
-│   ├── serial_reader.py              reads one port and writes all outputs
-│   ├── reader_manager.py             validates/configures/supervises many readers
-│   ├── Dockerfile                    builds the Linux/Raspberry Pi reader image
-│   ├── requirements.txt              reader Python packages
-│   └── bin/                          optional packaged host executables
-├── scripts/
-│   ├── dashboard.sh                  Linux/Raspberry Pi/macOS launcher
-│   ├── dashboard.ps1                Windows launcher
-│   ├── use_external_data.sh          temporary external-HDD output setup
-│   ├── remove_external_data.sh       safely restore local output directory
-│   ├── package_reader_mac.sh         build macOS executables
-│   ├── package_reader_windows.ps1    build Windows executables
-│   └── tools/                        optional empty-project scaffolding
-├── data/
-│   ├── csv/                          local CSV files
-│   └── root/                         local ROOT files
-├── grafana/
-│   ├── provisioning/                 automatic datasource/dashboard registration
-│   └── dashboards/                   serial-overview.json + serial-by-sensor.json
-├── logs/                             host-manager logs on macOS/Windows
-├── tests/                            automated checks
-└── docs/
-    ├── IMPLEMENTATION_GUIDE.md       this authoritative guide
-    └── VALIDATION.md                 test evidence and target checks
+├── dashboard.sh             RUN    launcher for Linux / Raspberry Pi / macOS
+├── dashboard.ps1            RUN    launcher for Windows
+├── README.md                READ FIRST
+├── .env                     private passwords/token, created by init (back it up)
+│
+├── config/                  EDIT   the only place you change anything
+│   └── readers.yaml
+│
+├── examples/                COPY FROM   never loaded by the system
+│   ├── README.md                 what each example shows
+│   ├── readers.starter.yaml      default setup; freshinstall resets config/ to it
+│   ├── current-sensor-tab-11-values.yaml
+│   ├── scale.yaml
+│   ├── two-devices-two-dashboards.yaml
+│   └── env.example               what .env contains
+│
+├── data/                    OUTPUT your CSV and ROOT files
+│   ├── csv/
+│   └── root/
+│
+├── docs/                    READ   this guide + validation record
+│
+└── app/                     DON'T TOUCH   code and files the system creates
+    ├── compose.yaml              InfluxDB + Grafana services
+    ├── reader/                   serial_reader.py, reader_manager.py, Dockerfile, requirements
+    │   └── bin/                  optional packaged macOS/Windows programs
+    ├── grafana/
+    │   ├── provisioning/         datasource + dashboard-folder registration
+    │   └── dashboards/           dashboards generated from config/readers.yaml
+    ├── runtime/                  created by the launcher: venv, logs, PID/stop files,
+    │                             generated.linux.yaml (reader containers)
+    ├── tools/                    packaging and external-drive scripts
+    └── tests/                    automated checks
 ```
+
+- **Run** the launcher in the top folder.
+- **Edit** only `config/readers.yaml`.
+- **Copy from** `examples/`; nothing there is loaded automatically.
+- **Results** are written to `data/`.
+- **`app/`** holds code, Docker/Grafana files, tools, and tests; `app/runtime/`
+  holds everything the launcher generates and is ignored by git.
+
+### Moving an existing installation to the new layout
+
+Earlier versions had `scripts/`, `reader/`, `grafana/`, `tests/`, `logs/`,
+`.venv/`, and `compose.yaml` at the top level. To move a running installation:
+
+1. In the old folder, stop everything: `./scripts/dashboard.sh stop`.
+2. Put the new project files in place (new folder or over the old one).
+3. Keep these three from the old installation: `.env`, `config/readers.yaml`,
+   and `data/`.
+4. Start with `./dashboard.sh start`. The first `start` rebuilds the reader
+   image and regenerates the dashboards.
+
+The InfluxDB and Grafana Docker volumes are named after the Compose project
+name `lab-dashboard`, not the folder layout, so database contents and Grafana
+settings are kept. Old leftovers (`scripts/`, `reader/`, `grafana/`, `tests/`,
+`logs/`, `.venv/`, top-level `compose.yaml`, `config/generated.linux.yaml`) can
+be deleted after the new layout runs; `freshinstall` also removes the generated
+ones.
 
 ---
 
@@ -375,13 +404,13 @@ lab-dashboard/
 `.env` is generated by:
 
 ```bash
-./scripts/dashboard.sh init
+./dashboard.sh init
 ```
 
 or on Windows:
 
 ```powershell
-.\scripts\dashboard.ps1 init
+.\dashboard.ps1 init
 ```
 
 It contains values like:
@@ -422,7 +451,7 @@ InfluxDB stores tokens in a form that cannot later reveal the original token val
 
 `init` creates random values. It does **not** yet pull images, create containers, or open serial ports.
 
-The important initial setup variables in `compose.yaml` are:
+The important initial setup variables in `app/compose.yaml` are:
 
 ```yaml
 DOCKER_INFLUXDB_INIT_MODE: setup
@@ -467,7 +496,7 @@ INFLUX_RETENTION=0s    # no automatic expiration
 For an already-created bucket, change `.env` and then deliberately apply it:
 
 ```bash
-./scripts/dashboard.sh retention
+./dashboard.sh retention
 ```
 
 The command finds the configured bucket and runs InfluxDB’s bucket-update command. Shortening retention can permanently remove older database data, so back up important work first.
@@ -477,7 +506,7 @@ The command finds the configured bucket and runs InfluxDB’s bucket-update comm
 Grafana datasource provisioning is stored in:
 
 ```text
-grafana/provisioning/datasources/influxdb.yaml
+app/grafana/provisioning/datasources/influxdb.yaml
 ```
 
 It declares:
@@ -497,7 +526,7 @@ Inside the Compose network, `influxdb` is the service name, so Grafana can reach
 You normally do **not** type the token into Grafana manually. Use this only if you create another manual datasource:
 
 ```bash
-./scripts/dashboard.sh credentials
+./dashboard.sh credentials
 ```
 
 The output identifies the `.env` location containing `INFLUX_TOKEN`.
@@ -513,19 +542,19 @@ Docker has two closely related concepts:
 | Image | Downloaded/built template, such as `influxdb:2.9.1` or `lab-dashboard-reader:local` |
 | Container | Running instance of an image, such as `lab-influxdb` |
 | Volume | Persistent Docker-managed disk storage, used for InfluxDB/Grafana state |
-| Bind mount | A real project folder shared with a container, such as `./data:/app/data` |
+| Bind mount | A real project folder shared with a container, such as `../data:/app/data` (relative to `app/`) |
 
 The launcher hides most Compose syntax. These are the important underlying commands:
 
 ```bash
-docker compose --env-file .env -f compose.yaml up -d --remove-orphans
+docker compose --env-file .env -f app/compose.yaml up -d --remove-orphans
 ```
 
 | Part | Meaning |
 |---|---|
 | `docker compose` | Run Docker Compose v2 |
 | `--env-file .env` | Load credentials/image choices from the protected file |
-| `-f compose.yaml` | Use the base service definition |
+| `-f app/compose.yaml` | Use the base service definition |
 | `up` | Create/start services; download images if absent |
 | `-d` | Detached/background mode; return the terminal prompt |
 | `--remove-orphans` | Remove old containers from this project that are no longer defined |
@@ -533,10 +562,10 @@ docker compose --env-file .env -f compose.yaml up -d --remove-orphans
 On Linux/Raspberry Pi, the launcher adds the generated reader overlay:
 
 ```bash
-docker compose --env-file .env -f compose.yaml -f config/generated.linux.yaml up -d --remove-orphans
+docker compose --env-file .env -f app/compose.yaml -f app/runtime/generated.linux.yaml up -d --remove-orphans
 ```
 
-`config/generated.linux.yaml` contains one service per enabled reader. For example, the `rtd` configuration produces a service conceptually like:
+`app/runtime/generated.linux.yaml` contains one service per enabled reader. For example, the `rtd` configuration produces a service conceptually like:
 
 ```yaml
 serial-reader-rtd:
@@ -544,9 +573,9 @@ serial-reader-rtd:
   container_name: lab-reader-rtd
   devices:
     - /dev/ttyACM0:/dev/ttyACM0
-  volumes:
-    - ./data:/app/data
-    - ./config/readers.yaml:/app/readers.yaml:ro
+  volumes:                     # relative to app/, the folder of app/compose.yaml
+    - ../data:/app/data
+    - ../config/readers.yaml:/app/readers.yaml:ro
   environment:
     INFLUX_URL: http://influxdb:8086
     INFLUX_ORG: ${INFLUX_ORG}
@@ -573,7 +602,7 @@ RUN python -m pip install --no-cache-dir --requirement requirements.txt
 COPY serial_reader.py reader_manager.py ./
 ```
 
-It starts from a small Python image, installs the packages in `reader/requirements.txt`, and copies the two Python programs. `dashboard.sh` builds it as:
+It starts from a small Python image, installs the packages in `app/reader/requirements.txt`, and copies the two Python programs. `dashboard.sh` builds it as:
 
 ```text
 lab-dashboard-reader:local
@@ -627,6 +656,7 @@ These values apply to every reader unless a reader overrides them. They prevent 
 |---|---|
 | `baudrate` | UART speed; must match the microcontroller firmware |
 | `delimiter` | Separator between values: `comma` (default), `tab`, `semicolon`, `space`, `auto`, or one symbol such as `\|` |
+| `dashboard` | Grafana dashboard the reader's graphs go to (default `Serial Sensor Overview`) |
 | `outputs` | Local formats: `[csv]`, `[root]`, or `[csv, root]` |
 | `measurement` | InfluxDB measurement name used for all points from this reader unless overridden |
 | `root_batch_size` | Number of rows accumulated before writing a ROOT batch; 64 balances small memory use and file efficiency |
@@ -649,6 +679,7 @@ These values apply to every reader unless a reader overrides them. They prevent 
 | `measurement` | Optional per-reader InfluxDB measurement override |
 | `sample_line` | Test-only example used by `selftest`; it is never read from the live serial port |
 | `delimiter` | Separator between values: `comma` (default), `tab`, `semicolon`, `space`, `auto`, or one symbol such as `\|`; may also be set under `defaults` |
+| `dashboard` | Name of the Grafana dashboard for this reader's graphs; readers with the same name share it (default `Serial Sensor Overview`) |
 
 ### `sensors` and `fields`: naming columns in order
 
@@ -731,7 +762,7 @@ only when the value must be an exact integer. The benefits are stricter validati
 `sample_line` lets:
 
 ```bash
-./scripts/dashboard.sh selftest
+./dashboard.sh selftest
 ```
 
 test the expected column count, numeric conversions, selected output mode, CSV writer, and ROOT writer without the hardware connected. It does not affect live readings and is not sent to the device.
@@ -741,11 +772,11 @@ test the expected column count, numeric conversions, selected output mode, CSV w
 The interactive command selects reader enabled state, ports, baudrates, delimiters, outputs, and rotation choices:
 
 ```bash
-./scripts/dashboard.sh configure
+./dashboard.sh configure
 ```
 
 Then use an editor when changing sensor names, field order, units, `plot`/`skip` settings, or `sample_line`.
-`configure` rewrites `readers.yaml` and drops its comments; `readers.example.yaml`
+`configure` rewrites `readers.yaml` and drops its comments; `readers.starter.yaml`
 keeps the commented reference:
 
 ```bash
@@ -755,9 +786,9 @@ nano config/readers.yaml
 After any edit:
 
 ```bash
-./scripts/dashboard.sh validate
-./scripts/dashboard.sh selftest
-./scripts/dashboard.sh resetscripts
+./dashboard.sh validate
+./dashboard.sh selftest
+./dashboard.sh resetscripts
 ```
 
 ---
@@ -931,11 +962,11 @@ http://127.0.0.1:3000
 At startup Grafana reads two mounted directories:
 
 ```text
-grafana/provisioning/  → datasource registration
-grafana/dashboards/    → dashboard JSON (overview + one graph per sensor)
+app/grafana/provisioning/  → datasource registration
+app/grafana/dashboards/    → dashboard JSON generated from readers.yaml (one file per dashboard)
 ```
 
-The datasource file creates an InfluxDB datasource named `InfluxDB` with UID `influxdb-main`. The dashboard provider file registers both JSON dashboards in the **Serial Sensors** folder. Therefore a new deployment has a datasource and starter dashboards without manually clicking through configuration pages.
+The datasource file creates an InfluxDB datasource named `InfluxDB` with UID `influxdb-main`. The dashboard provider file registers the JSON dashboard in the **Serial Sensors** folder. Therefore a new deployment has a datasource and dashboard without manually clicking through configuration pages.
 
 ### The complete automatic-dashboard chain
 
@@ -944,12 +975,11 @@ questions:
 
 | File | Question answered |
 |---|---|
-| `grafana/provisioning/datasources/influxdb.yaml` | Which database can Grafana query, at what URL, with which organization/bucket/token? |
-| `grafana/provisioning/dashboards/default.yaml` | Where should Grafana look on disk for dashboard definitions, and in which Grafana folder should it place them? |
-| `grafana/dashboards/serial-overview.json` | What dashboard, variables, panels, layout, refresh rate, and Flux query should appear? |
-| `grafana/dashboards/serial-by-sensor.json` | The same query, repeated as one graph per sensor (see “One graph per sensor” below). |
+| `app/grafana/provisioning/datasources/influxdb.yaml` | Which database can Grafana query, at what URL, with which organization/bucket/token? |
+| `app/grafana/provisioning/dashboards/default.yaml` | Where should Grafana look on disk for dashboard definitions, and in which Grafana folder should it place them? |
+| `app/grafana/dashboards/serial-overview.json` and `serial-dashboard-*.json` | What panels, layout, refresh rate, and Flux queries should appear? Generated from `readers.yaml` by the launcher, one file per dashboard name. |
 
-They are connected by `compose.yaml`:
+They are connected by `app/compose.yaml`:
 
 ```yaml
 environment:
@@ -976,9 +1006,11 @@ When `lab-grafana` starts, this exact sequence occurs:
 4. `default.yaml` registers a file provider whose path is
    `/var/lib/grafana/dashboards`.
 5. Compose has mounted the repository dashboard folder at exactly that path, so
-   Grafana finds `serial-overview.json` and `serial-by-sensor.json`.
-6. Grafana reads the JSON and creates/updates the dashboards whose stable UIDs are
-   `serial-sensor-overview` and `serial-sensor-groups` in the **Serial Sensors** folder.
+   Grafana finds the dashboard files the launcher generated from `readers.yaml`
+   just before starting the services (`serial-overview.json` and, for other
+   `dashboard:` names, `serial-dashboard-<name>.json`).
+6. Grafana reads each JSON file and creates/updates the dashboard with its stable
+   UID (for example `serial-sensor-overview`) in the **Serial Sensors** folder.
 7. Each dashboard panel refers to datasource UID `influxdb-main`; that exact UID
    matches the datasource created in step 2.
 8. Grafana stores its working database representation in the `grafana-data`
@@ -1069,179 +1101,176 @@ providers:
 | `updateIntervalSeconds: 30` | Grafana polls the directory every 30 seconds for changed JSON. A value above ten seconds deliberately uses polling, which is reliable for Docker bind mounts. |
 | `options.path` | Container path containing dashboard JSON files; it matches the Compose bind mount. |
 
-### `serial-overview.json`: what actually creates the visible dashboard
+### Dashboards generated from `readers.yaml`
 
-JSON is strict structured data: objects use `{}`, lists use `[]`, keys/strings
-use double quotes, and comments/trailing commas are not allowed. Validate after
-manual edits with:
+The visible dashboards are written by `reader_manager.py --write-dashboards
+app/grafana/dashboards` every time `start`, `startservices`, `restartall`, or
+`resetscripts` runs. By default every reader goes to **Serial Sensor Overview**
+(`serial-overview.json`); see “Several dashboards” below. A file is rewritten
+only when its result changes, and the provider picks the change up within 30
+seconds, so no Grafana restart is needed. If `readers.yaml` is invalid, the
+launcher prints a warning and keeps the previous dashboards; services and
+readers still start.
 
-```bash
-python3 -m json.tool grafana/dashboards/serial-overview.json
+Layout:
+
+```text
+row: <reader name> (<port>)
+  [ graph: <title>               18 columns ][ <title> - latest   6 columns ]
+  [ graph: <next title>                     ][ <next title> - latest        ]
+  ...
+row: <next reader on this dashboard> (<port>)
+  ...
+row (collapsed): All stored channels of these readers (includes old or renamed ones)
 ```
 
-The important top-level/dashboard pieces are:
+How `readers.yaml` maps onto it:
 
-| JSON location | Visible/runtime effect |
+| `readers.yaml` | Dashboard |
 |---|---|
-| `annotations.list` | Optional dashboard event/annotation sources; currently empty. |
-| `editable` | Permits dashboard editing in the browser, subject also to provider settings. |
-| `fiscalYearStartMonth` | Calendar/fiscal display setting; `0` means January. |
-| `graphTooltip` | Dashboard-wide cursor/tooltip synchronization mode. |
-| `id: null` | No instance-specific numeric database ID is shipped; Grafana assigns one locally. |
-| `links` | Optional dashboard navigation links; currently empty. |
-| `title` | Dashboard title: **Serial Sensor Overview**. |
-| `uid` | Stable URL/import identity: `serial-sensor-overview`. |
-| `timezone: "browser"` | Shows time in the browser’s timezone while stored timestamps remain UTC. |
-| `time.from` / `time.to` | Initial time picker range (`now-30m` to `now`). |
-| `timepicker` | Additional time-picker options; the empty object uses Grafana defaults. |
-| `refresh: "5s"` | Automatically reruns variable/panel queries every five seconds. |
-| `templating.list` | Creates the Measurement, Setup, and Sensor dropdowns. |
-| `panels` | List of visualizations on the dashboard. The current JSON contains one time-series panel. |
-| `panels[].id` | Numeric identity unique inside this dashboard. |
-| `panels[].type` | Visualization plugin; `timeseries` renders the line graph. |
-| `panels[].title` / `description` | Visible panel heading and help text. |
-| `panels[].gridPos` | Panel height, width, and x/y location on Grafana’s 24-column grid. |
-| `panels[].datasource` | Default datasource type/UID for the panel. |
-| `panels[].fieldConfig.defaults` | Display-name template plus drawing options such as line style/width and point visibility. |
-| `panels[].fieldConfig.overrides` | Optional per-series styling rules; currently empty. |
-| `panels[].options.legend` | Legend visibility, layout, placement, and calculations. |
-| `panels[].options.tooltip` | Hover behavior for one/all series and sorting. |
-| `panels[].targets` | One or more queries; target `A` contains datasource UID and Flux text. |
-| `schemaVersion` | Grafana dashboard JSON schema generation used when serialized. |
-| `tags` | Search/organization labels attached to the dashboard. |
-| `version` | Dashboard revision metadata; provisioning identifies the dashboard primarily by UID. |
+| each enabled reader | a row titled with the reader name and port |
+| each enabled sensor | one graph and, to its right, a panel with the latest value of each channel; both titled with the sensor name |
+| sensor `title: ...` | graph title; sensors of one reader with the same `title` share one graph and one latest-values panel |
+| field names | legend and latest-value names as `sensor/channel`, for example `L2T/L2 Total` |
+| field `unit` | axis/value unit when every channel of a graph has the same unit (`A` amp, `mA`, `V` volt, `mV`, `W`, `kW`, `C` celsius, `F`, `ohm`, `Hz`, `%`, `Pa`, `hPa`, `g`, `kg`, `s`, `ms`; any other text is shown as a suffix) |
+| field `plot: false` or `skip: true` | not shown |
+| sensor or reader `enabled: false` | not shown |
 
-Inside the panel, both `datasource` references use:
+Example: values 1–3 and 4 in one graph, values 5–7 in another:
+
+```yaml
+    sensors:
+      L2:
+        enabled: true
+        title: Line 2 currents
+        channels: 3
+        fields:
+          - {name: L2 U1, unit: A}
+          - {name: L2 U2, unit: A}
+          - {name: L2 U3, unit: A}
+      L2T:
+        enabled: true
+        title: Line 2 currents     # same title: drawn in the same graph as L2
+        channels: 1
+        fields:
+          - {name: L2 Total, unit: A}
+      L3:                          # no title: graph titled "L3"
+        enabled: true
+        channels: 3
+        fields:
+          - {name: L3 U1, unit: A}
+          - {name: L3 U2, unit: A}
+          - {name: L3 U3, unit: A}
+```
+
+A sensor is always a run of consecutive values in the line; `title` can join
+several consecutive sensors in one graph. Changing a `title` only changes the
+dashboard, not the stored data, so it creates no new InfluxDB series.
+
+Each graph asks only for the channels currently listed in `readers.yaml`:
+
+```flux
+from(bucket: v.defaultBucket)
+  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)
+  |> filter(fn: (r) => r._measurement == "arduino_data" and r._field == "value")
+  |> filter(fn: (r) => r.setup == "currentsensor_setup")
+  |> filter(fn: (r) => (r.sensor == "L2" and contains(value: r.channel, set: ["L2 U1", "L2 U2", "L2 U3"])) or (r.sensor == "L2T" and contains(value: r.channel, set: ["L2 Total"])))
+  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)
+  |> yield(name: "series")
+```
+
+The latest-values panel uses the same filters with `|> last()` instead of
+`aggregateWindow`. Because channels are listed explicitly, renamed, removed, or
+regrouped channels leave the graphs as soon as the dashboard is regenerated.
+Their old data stays in InfluxDB until retention removes it and can still be
+seen in the collapsed **All stored channels of these readers** row at the
+bottom, which shows every stored channel of the dashboard's `setup` names.
+
+`v.windowPeriod` is chosen by Grafana from the time range and panel width;
+`last` keeps the newest value in each window. Do not add `group(columns: ...)`
+(it displayed series incorrectly in this deployment), and do not leave a
+diagnostic `|> limit(n: 20)` in a panel; it returns only 20 records.
+
+Every panel and query refers to the datasource as:
 
 ```json
 {"type": "influxdb", "uid": "influxdb-main"}
 ```
 
-That UID is the bridge to `influxdb.yaml`. The JSON does not contain the token,
-InfluxDB password, or container URL.
+That UID is the bridge to `influxdb.yaml`. The JSON contains no token, password,
+or container URL.
 
-Each item in `templating.list` is a dashboard variable. Its Flux schema query
-discovers real values from the default bucket:
+Main top-level JSON values:
 
-```flux
-schema.measurements(bucket: v.defaultBucket)
-schema.tagValues(bucket: v.defaultBucket, tag: "setup")
-schema.tagValues(bucket: v.defaultBucket, tag: "sensor")
-```
-
-`includeAll: true`, `multi: true`, and `allValue: ".*"` let the user select one,
-many, or all values. The panel substitutes those variables through the regex
-forms `${measurement:regex}`, `${setup:regex}`, and `${sensor:regex}`.
-
-The dashboard is therefore generic: adding a sensor does
-not require a new panel merely to make its data available. The dropdowns and
-query discover the new measurement/tags. You may later add specialized panels
-for clearer units, thresholds, alerts, or layouts.
-
-Grafana’s own settings and edits are retained in the `grafana-data` Docker volume. The dashboard provider sets `allowUiUpdates: true`, so after editing a dashboard in the browser you can use **Save dashboard** to persist the change in that volume.
-
-### Updating a provisioned dashboard later
-
-There are two valid workflows. Choose one deliberately for each change.
-
-**Quick local browser change:** edit the dashboard in Grafana, then click **Save dashboard**. `allowUiUpdates: true` permits this. The result is stored in Grafana’s `grafana-data` Docker volume and survives normal `stop`/`start`.
-
-**Reproducible project change:** in Grafana, use **Save dashboard → Advanced options → Copy JSON to Clipboard** or **Save JSON to file**. Choose the Classic model for this Grafana 12.4 project. Replace the contents of `grafana/dashboards/serial-overview.json` with that exported JSON, preserve the dashboard `uid`, validate it with `python3 -m json.tool`, and run:
-
-```bash
-./scripts/dashboard.sh restartall
-```
-
-The provider polls the dashboard directory every 30 seconds (`updateIntervalSeconds: 30`), so it will also detect a changed file while Grafana is running. Restarting is the clearest way to apply the file deliberately during development.
-
-Important: Grafana cannot automatically write a browser edit back into the JSON provisioning file. If you later change the JSON file, Grafana overwrites the browser-saved version with the file version. Therefore, after a browser edit you want to keep for future deployments, export it back to `serial-overview.json` (or `serial-by-sensor.json` for the group dashboard, keeping its `uid` `serial-sensor-groups`). This JSON file is the portable/source-controlled dashboard definition; the Grafana volume is the local working copy.
-
-### Dashboard selectors
-
-The starter dashboard has variables for:
-
-```text
-Measurement
-Setup
-Sensor
-```
-
-They are derived from the stored InfluxDB measurements/tags. Select **All** to see every matching series or choose, for example:
-
-```text
-Measurement: arduino_data
-Setup:       rtd_setup
-Sensor:      RTD1
-```
-
-Fields with `plot: false` or `skip: true` are never written to InfluxDB, so they
-do not appear in these selectors or in the panel.
-
-### One graph per sensor: `serial-by-sensor.json`
-
-A second provisioned dashboard, **Serial Sensors by Group**, repeats its graph
-once for every sensor that has data in the selected time range. Group values in
-`readers.yaml` by sensor (each sensor is a run of consecutive columns) and each
-group gets its own graph, titled with the sensor name, with a legend table of
-channel names and last values. The sensor selector lists only sensors with data
-in the current time range, so renamed or removed sensors disappear once their
-old data leaves the range.
-
-How it differs from `serial-overview.json`:
-
-| Setting | Effect |
+| JSON location | Effect |
 |---|---|
-| panel `repeat: "sensor"`, `maxPerRow: 2` | one graph per selected sensor, two per row |
-| panel `title: "$sensor"` | each graph is titled with its sensor name |
-| `displayName: "${__field.labels.channel}"` | legend shows only the channel name |
-| legend `displayMode: table`, `calcs: [lastNotNull]` | legend table with each channel's latest value |
-| sensor variable `start: v.timeRangeStart`, `refresh: 2` | only sensors with data in the selected time range; reloaded when the range changes |
-| sensor variable `predicate` on `setup` | the sensor list follows the Setup selector |
+| `uid` | Stable dashboard identity and URL, made from the dashboard name (`Serial Sensor Overview` → `serial-sensor-overview`) |
+| `title` | The dashboard name, for example **Serial Sensor Overview** |
+| `refresh: "5s"`, `time: now-30m` | Auto-refresh interval and initial time range |
+| `timezone: "browser"` | Shows times in the browser time zone; stored timestamps stay UTC |
+| `templating.list: []` | No dropdowns: the panels already follow `readers.yaml` |
+| `panels` | `row`, `timeseries`, and `stat` panels as described above; `gridPos` places them on Grafana's 24-column grid |
+| `description`, `tags` | Marks the dashboard as generated |
 
-Example for an 11-value line grouped as 3 + 1 + 3 + 1 + 3 values:
+### Several dashboards: `dashboard:`
+
+Each reader's graphs go to the dashboard named by its `dashboard` setting.
+Readers with the same name share that dashboard, each as its own row; readers
+without it go to **Serial Sensor Overview**. It can also be set once under
+`defaults`.
 
 ```yaml
-    sensors:
-      L2:  {enabled: true, channels: 3, fields: [{name: L2 U1, unit: A}, {name: L2 U2, unit: A}, {name: L2 U3, unit: A}]}
-      L2T: {enabled: true, channels: 1, fields: [{name: L2 Total, unit: A}]}
-      L3:  {enabled: true, channels: 3, fields: [{name: L3 U1, unit: A}, {name: L3 U2, unit: A}, {name: L3 U3, unit: A}]}
-      L3T: {enabled: true, channels: 1, fields: [{name: L3 Total, unit: A}]}
-      Extra: {enabled: true, channels: 3, fields: [{name: t1, unit: C}, {name: u1, skip: true}, {name: u2, skip: true}]}
+readers:
+  currentsensor:
+    enabled: true
+    dashboard: Current monitoring
+    port: /dev/ttyACM0
+    ...
+  scale:
+    enabled: true
+    dashboard: Scale
+    port: /dev/ttyACM1
+    ...
 ```
 
-Regrouping fields into new sensors creates new series once; the old combined
-series stay visible only while their data is inside the time range.
+Result in Grafana:
+
+```text
+Dashboards
+└── Serial Sensors
+    ├── Current monitoring    currentsensor row and its graphs
+    └── Scale                 scale row and its graphs
+```
+
+| Dashboard name | File in `app/grafana/dashboards/` | Grafana UID |
+|---|---|---|
+| `Serial Sensor Overview` (default) | `serial-overview.json` | `serial-sensor-overview` |
+| `Current monitoring` | `serial-dashboard-current-monitoring.json` | `current-monitoring` |
+| `Scale` | `serial-dashboard-scale.json` | `scale` |
+
+When no enabled reader uses a dashboard name any more, its generated file is
+deleted and Grafana removes that dashboard. Only files the generator wrote are
+deleted (they carry the description “Generated from config/readers.yaml”); your
+own JSON files in that folder are never touched. Renaming a dashboard gives it a
+new UID and URL, so update any bookmark. Two names that differ only in case or
+punctuation (`Scale` and `scale`) map to the same UID; `validate` rejects them.
+
+### Customizing a dashboard
+
+Because the files are generated, changes saved in the browser to a generated
+dashboard are replaced the next time its file changes (after a `readers.yaml`
+change followed by `start` or `resetscripts`). To keep your own layout,
+thresholds, or styling:
+
+- use **Save dashboard → Save as** in Grafana to make a copy with a new title;
+  the copy is stored in the `grafana-data` volume and is never overwritten; or
+- add your own JSON file with a different `uid` to `app/grafana/dashboards/`.
 
 Long straight lines across hours without data (for example overnight) are drawn
 by Grafana between the last point before the gap and the first point after it.
-To break them, edit the graph and set **Graph styles → Disconnect values →
-Threshold** (for example `10m`). It is not preset in the JSON because a fixed
-threshold can hide every line when zooming out to many days.
-
-### The correct starter Flux query
-
-When editing a panel, use this query. It is also the query stored in the provisioned dashboard JSON:
-
-```flux
-from(bucket: v.defaultBucket)
-  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)
-  |> filter(fn: (r) => r._measurement =~ /^${measurement:regex}$/)
-  |> filter(fn: (r) => r._field == "value")
-  |> filter(fn: (r) => r.setup =~ /^${setup:regex}$/)
-  |> filter(fn: (r) => r.sensor =~ /^${sensor:regex}$/)
-  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)
-  |> yield(name: "series")
-```
-
-Do not add `group(columns: ...)` to this dashboard panel. The extra grouping made Grafana display the series incorrectly in this deployment. `v.windowPeriod` is selected by Grafana from the current time range/resolution; `last` keeps the newest value within each visual time window.
-
-Do not leave a diagnostic line like this in a normal panel:
-
-```flux
-|> limit(n: 20)
-```
-
-It deliberately returns only 20 records.
+In your copy, set **Graph styles → Disconnect values → Threshold** (for example
+`10m`) to break them. It is not preset because a fixed threshold can hide every
+line when zooming out to many days.
 
 ---
 
@@ -1250,13 +1279,13 @@ It deliberately returns only 20 records.
 The Linux/Raspberry Pi/macOS launcher is:
 
 ```bash
-./scripts/dashboard.sh <command>
+./dashboard.sh <command>
 ```
 
 The Windows equivalent is:
 
 ```powershell
-.\scripts\dashboard.ps1 <command>
+.\dashboard.ps1 <command>
 ```
 
 | Command | What it does | Does it delete measurements/dashboards? |
@@ -1265,11 +1294,11 @@ The Windows equivalent is:
 | `configure` | Interactive reader configuration | No |
 | `validate` | Checks YAML structure, fields, ports/config consistency without reading the device | No |
 | `selftest` | Uses `sample_line` and temporary files to test parsing/CSV/ROOT writes | No |
-| `startservices` | Starts InfluxDB + Grafana only | No |
-| `start` | Starts InfluxDB, Grafana, and every enabled reader | No |
+| `startservices` | Regenerates the dashboards from `readers.yaml`, starts InfluxDB + Grafana only | No |
+| `start` | Regenerates the dashboards, starts InfluxDB, Grafana, and every enabled reader | No |
 | `stop` | Gracefully stops the complete stack | No |
 | `restartall` | Runs `stop`, then `start` | No |
-| `resetscripts` | Restarts/rebuilds only readers | No |
+| `resetscripts` | Regenerates the dashboards, restarts/rebuilds only readers | No |
 | `logs` | Follows reader logs | No |
 | `alllogs` | Follows readers + InfluxDB + Grafana logs | No |
 | `status` | Shows running containers/processes | No |
@@ -1309,7 +1338,7 @@ After `wipedatabase`, run `start`. InfluxDB sees an empty new volume and initial
 
 1. `configure` builds the reader image temporarily to run the manager interactively.
 2. `start` validates real `/dev/tty*` paths and read/write permissions.
-3. The manager generates `config/generated.linux.yaml`.
+3. The manager generates `app/runtime/generated.linux.yaml`.
 4. Compose starts a reader container per enabled port.
 
 You normally need membership in the serial group:
@@ -1322,21 +1351,21 @@ Log out/in after this command.
 
 ### macOS
 
-Docker Desktop runs InfluxDB/Grafana. The launcher creates a local `.venv` only if packaged reader binaries are absent, then runs `reader_manager.py` as a background host process. Its log is:
+Docker Desktop runs InfluxDB/Grafana. The launcher creates a local `app/runtime/venv` only if packaged reader binaries are absent, then runs `reader_manager.py` as a background host process. Its log is:
 
 ```text
-logs/reader-manager.log
+app/runtime/logs/reader-manager.log
 ```
 
 Use `/dev/cu.*` serial ports, not `/dev/tty.*`, for normal outgoing serial connections.
 
 ### Windows
 
-Docker Desktop runs InfluxDB/Grafana. The PowerShell launcher runs the manager on the host, using Python in `.venv` or files such as:
+Docker Desktop runs InfluxDB/Grafana. The PowerShell launcher runs the manager on the host, using Python in `app/runtime/venv` or files such as:
 
 ```text
-reader/bin/reader-manager.exe
-reader/bin/serial-reader.exe
+app/reader/bin/reader-manager.exe
+app/reader/bin/serial-reader.exe
 ```
 
 Use `COM5`, `COM6`, etc. Only one program can normally hold a COM port, so close Arduino Serial Monitor, PuTTY, VS Code serial monitors, and old readers first.
@@ -1348,10 +1377,10 @@ Use `COM5`, `COM6`, etc. Only one program can normally hold a COM port, so close
 The external-drive helpers redirect only `data/`. They do not move InfluxDB/Grafana Docker volumes from the SD card.
 
 ```bash
-./scripts/dashboard.sh stop
-./scripts/use_external_data.sh "/media/$USER/DRIVE_LABEL"
+./dashboard.sh stop
+./app/tools/use_external_data.sh "/media/$USER/DRIVE_LABEL"
 # type EXTERNAL
-./scripts/dashboard.sh start
+./dashboard.sh start
 ```
 
 The setup helper saves the original local directory as:
@@ -1369,8 +1398,8 @@ data → /media/<user>/DRIVE_LABEL/lab-dashboard-test-data
 When finished:
 
 ```bash
-./scripts/dashboard.sh stop
-./scripts/remove_external_data.sh
+./dashboard.sh stop
+./app/tools/remove_external_data.sh
 # type RESTORE
 sudo umount "/media/$USER/DRIVE_LABEL"
 ```
@@ -1391,16 +1420,16 @@ docker ps
 docker system df -v
 
 # InfluxDB/Grafana service status through the project definition
-docker compose --env-file .env -f compose.yaml ps
+docker compose --env-file .env -f app/compose.yaml ps
 
 # Base service logs
-docker compose --env-file .env -f compose.yaml logs --tail=100 influxdb grafana
+docker compose --env-file .env -f app/compose.yaml logs --tail=100 influxdb grafana
 
 # One Linux reader’s logs
 docker logs --tail=100 -f lab-reader-rtd
 
 # The resolved Compose definition, after environment substitutions
-docker compose --env-file .env -f compose.yaml config
+docker compose --env-file .env -f app/compose.yaml config
 ```
 
 Avoid generic destructive cleanup such as:
@@ -1433,12 +1462,12 @@ Use this sequence when adding a new serial device:
 Commands:
 
 ```bash
-./scripts/dashboard.sh configure
-./scripts/dashboard.sh validate
-./scripts/dashboard.sh selftest
-./scripts/dashboard.sh startservices
-./scripts/dashboard.sh start
-./scripts/dashboard.sh logs
+./dashboard.sh configure
+./dashboard.sh validate
+./dashboard.sh selftest
+./dashboard.sh startservices
+./dashboard.sh start
+./dashboard.sh logs
 ```
 
 For another physical port, create/enable another entry such as `scale:` or `opc4:` in the same `readers.yaml`. Do not duplicate the Python program.
@@ -1461,10 +1490,10 @@ For another physical port, create/enable another entry such as `scale:` or `opc4
 Useful commands:
 
 ```bash
-./scripts/dashboard.sh status
-./scripts/dashboard.sh logs
-./scripts/dashboard.sh alllogs
-./scripts/dashboard.sh credentials
+./dashboard.sh status
+./dashboard.sh logs
+./dashboard.sh alllogs
+./dashboard.sh credentials
 ```
 
 ---
@@ -1487,17 +1516,17 @@ Use this mapping:
 
 | You want to change… | File/command |
 |---|---|
-| Serial port or baud rate | `./scripts/dashboard.sh configure` or `config/readers.yaml` |
+| Serial port or baud rate | `./dashboard.sh configure` or `config/readers.yaml` |
 | CSV names/order/units | `config/readers.yaml` |
 | Which readers run | `enabled: true/false` in `config/readers.yaml` |
 | CSV vs ROOT vs both | `outputs:` in `config/readers.yaml` |
 | File rotation intervals | `csv_rotate_hours` / `root_rotate_hours` in `config/readers.yaml` |
-| Database retention | `.env`, then `./scripts/dashboard.sh retention` for an existing bucket |
+| Database retention | `.env`, then `./dashboard.sh retention` for an existing bucket |
 | Grafana username/password | `.env` before first initialization; change through Grafana or edit `.env` only before a new initialization |
 | InfluxDB username/password/token | `.env` before first initialization; preserve it with the database. `wipedatabase` keeps these values. |
 | Grafana panel styling/query | Grafana browser UI, then **Save dashboard** |
 | Value separator, hidden or ignored columns | `delimiter`, `plot: false`, `skip: true` in `config/readers.yaml` |
-| Reader parser behavior | `reader/serial_reader.py` only when the flat line protocol itself changes |
+| Reader parser behavior | `app/reader/serial_reader.py` only when the flat line protocol itself changes |
 | Multiple physical devices | Add/configure another reader entry in `config/readers.yaml` |
 
 That separation is the central design choice: YAML describes the acquisition layout, `.env` describes protected service configuration, launchers manage lifecycle, and Python stays general.
@@ -1512,11 +1541,11 @@ The generated dashboard project delivered here currently has a different process
 
 | Platform | What keeps readers running | Where to inspect output |
 |---|---|---|
-| Linux / Raspberry Pi | Docker containers with `restart: unless-stopped` | `./scripts/dashboard.sh logs` |
-| macOS | `nohup` host manager plus `reader/reader.pid` | `./scripts/dashboard.sh logs` |
-| Windows | PowerShell `Start-Process` plus `reader/reader.pid` | `./scripts/dashboard.ps1 logs` |
+| Linux / Raspberry Pi | Docker containers with `restart: unless-stopped` | `./dashboard.sh logs` |
+| macOS | `nohup` host manager plus `app/runtime/reader.pid` | `./dashboard.sh logs` |
+| Windows | PowerShell `Start-Process` plus `app/runtime/reader.pid` | `.\dashboard.ps1 logs` |
 
-There are therefore no `tmux new-session`, `tmux send-keys`, or `tmux attach-session` calls in the generated `scripts/dashboard.sh`. Docker restart policies currently keep Linux/Raspberry Pi readers alive; macOS and Windows launchers track a host manager PID and log. This is a difference from your original launcher, not a reason to dismiss or erase its tmux design.
+There are therefore no `tmux new-session`, `tmux send-keys`, or `tmux attach-session` calls in the generated `dashboard.sh`. Docker restart policies currently keep Linux/Raspberry Pi readers alive; macOS and Windows launchers track a host manager PID and log. This is a difference from your original launcher, not a reason to dismiss or erase its tmux design.
 
 If the project you are running on the Raspberry Pi has tmux lines, it is a different/earlier launcher version or the original `run_2opc.sh`, not the generated `dashboard.sh` in this delivery. I incorrectly described the lack of tmux as a deliberate replacement without clearly separating those two codebases. The documentation should not have implied that your original project did not use tmux.
 
@@ -1524,14 +1553,14 @@ You may still use tmux as a convenient terminal workspace, for example:
 
 ```bash
 tmux new -s dashboard
-./scripts/dashboard.sh logs
+./dashboard.sh logs
 ```
 
 That only keeps the *log-viewing terminal* open. It does not own, stop, or restart the generated dashboard services. Pressing `Ctrl+C` leaves the containers/readers running; use `dashboard.sh stop` when you actually want to stop acquisition.
 
 ---
 
-## 21. Bash launcher: `scripts/dashboard.sh`
+## 21. Bash launcher: `dashboard.sh`
 
 The first lines establish a predictable execution environment:
 
@@ -1539,27 +1568,33 @@ The first lines establish a predictable execution environment:
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ```
 
 - `#!/usr/bin/env bash` asks the operating system to run the file using Bash found in `PATH`.
 - `set -e` stops on a failed command instead of continuing with a half-completed deployment.
 - `set -u` treats an unset variable as an error; this catches missing configuration early.
 - `set -o pipefail` makes a pipeline fail if any command inside it fails, not only the last one.
-- `${BASH_SOURCE[0]}` is the path to this script. Resolving `SCRIPT_DIR` and then `PROJECT_DIR` means commands work even when launched from another directory, such as `~/Downloads`.
+- `${BASH_SOURCE[0]}` is the path to this script. The launcher sits in the project folder, so its own folder is `PROJECT_DIR`; commands work even when launched from another directory, such as `~/Downloads`.
 
 The launcher records important paths once:
 
 ```bash
+APP_DIR="$PROJECT_DIR/app"
+RUNTIME_DIR="$APP_DIR/runtime"
+READER_DIR="$APP_DIR/reader"
 ENV_FILE="$PROJECT_DIR/.env"
-BASE_COMPOSE="$PROJECT_DIR/compose.yaml"
-GENERATED_COMPOSE="$PROJECT_DIR/config/generated.linux.yaml"
+BASE_COMPOSE="$APP_DIR/compose.yaml"
+GENERATED_COMPOSE="$RUNTIME_DIR/generated.linux.yaml"
 READERS_CONFIG="$PROJECT_DIR/config/readers.yaml"
-PID_FILE="$PROJECT_DIR/reader/reader.pid"
+READERS_TEMPLATE="$PROJECT_DIR/examples/readers.starter.yaml"
+DASHBOARD_DIR="$APP_DIR/grafana/dashboards"
+PID_FILE="$RUNTIME_DIR/reader.pid"
+VENV_DIR="$RUNTIME_DIR/venv"
 ```
 
-This avoids fragile relative paths such as `../../config/readers.yaml`. The generated Linux Compose file is intentionally separate: it is recreated from `readers.yaml` and must not be edited by hand.
+This avoids fragile relative paths such as `../../config/readers.yaml`, and
+keeps everything the launcher creates under `app/runtime/`. The generated Linux Compose file is intentionally separate: it is recreated from `readers.yaml` and must not be edited by hand.
 
 ### Credentials are generated before Docker initializes InfluxDB
 
@@ -1588,14 +1623,14 @@ On the first `docker compose up`, InfluxDB consumes `DOCKER_INFLUXDB_INIT_*` var
 Instead of repeating a long command in every function, the script has wrappers conceptually equivalent to:
 
 ```bash
-docker compose --env-file .env -f compose.yaml up -d
+docker compose --env-file .env -f app/compose.yaml up -d
 ```
 
 The pieces mean:
 
 - `docker compose`: Compose subcommand supplied by Docker.
 - `--env-file .env`: substitute `${VARIABLE}` in Compose using this project’s credentials/configuration.
-- `-f compose.yaml`: choose the base service definition.
+- `-f app/compose.yaml`: choose the base service definition.
 - `up`: create or start services.
 - `-d`: detach so the launcher returns to the terminal while services continue in the background.
 
@@ -1608,11 +1643,11 @@ On Linux/Raspberry Pi, an extra generated file is included with a second `-f` fl
 | `init` | Creates `.env` only | Yes |
 | `configure` | Interactively changes `config/readers.yaml` | Yes |
 | `validate` | Runs reader-manager checks without opening a port | Yes |
-| `startservices` | Starts only InfluxDB and Grafana | Yes |
-| `start` | Generates Linux reader overlay if needed, starts services/readers | Yes |
+| `startservices` | Regenerates the dashboards; starts only InfluxDB and Grafana | Yes |
+| `start` | Regenerates the dashboards, generates Linux reader overlay if needed, starts services/readers | Yes |
 | `stop` | Stops managed readers and `docker compose down` | Yes, named volumes remain |
 | `restartall` | Equivalent to safe `stop` then `start` | Yes |
-| `resetscripts` | Rebuilds/restarts readers only | Yes |
+| `resetscripts` | Regenerates the dashboards; rebuilds/restarts readers only | Yes |
 | `wipedatabase` | Requires `WIPE DATABASE`; removes Docker volumes while preserving `.env`, YAML, CSV, and ROOT | No database/dashboard data |
 | `freshinstall` | Requires `FRESH INSTALL`; removes project runtime state but preserves `data/` | No database/dashboard data; CSV/ROOT files survive |
 
@@ -1622,10 +1657,10 @@ This distinction is important: **normal stop/start and `restartall` do not delet
 
 ## 22. Docker Compose and the container architecture
 
-`compose.yaml` is the stable base definition. It contains services that are always the same for every setup:
+`app/compose.yaml` is the stable base definition. It contains services that are always the same for every setup:
 
 ```text
-compose.yaml
+app/compose.yaml
 ├── influxdb       persistent time-series database
 └── grafana         dashboard web application
 
@@ -1692,9 +1727,9 @@ services:
     restart: unless-stopped
     devices:
       - "/dev/ttyACM0:/dev/ttyACM0"
-    volumes:
-      - ./config/readers.yaml:/app/readers.yaml:ro
-      - ./data:/app/data
+    volumes:                   # relative to app/, the folder of app/compose.yaml
+      - ../data:/app/data
+      - ../config/readers.yaml:/app/readers.yaml:ro
     command:
       - python
       - /app/serial_reader.py
@@ -1710,12 +1745,12 @@ services:
 
 ### Images are downloaded once, then reused
 
-The first `start` asks Docker to pull InfluxDB/Grafana images because the machine has no local copy. A later `start` checks whether the configured image tag is already present and normally reuses it; it does **not** reinstall the applications each time. The local reader image is built from `reader/Dockerfile` and Docker reuses unchanged build layers. `resetscripts` is the preferred command after changing reader Python code.
+The first `start` asks Docker to pull InfluxDB/Grafana images because the machine has no local copy. A later `start` checks whether the configured image tag is already present and normally reuses it; it does **not** reinstall the applications each time. The local reader image is built from `app/reader/Dockerfile` and Docker reuses unchanged build layers. `resetscripts` is the preferred command after changing reader Python code.
 
 To inspect real state:
 
 ```bash
-docker compose --env-file .env -f compose.yaml ps
+docker compose --env-file .env -f app/compose.yaml ps
 docker image ls
 docker volume ls
 docker volume inspect lab-dashboard_influxdb-data
@@ -1801,7 +1836,7 @@ Changing one does not conflict with the other. Files are created below `data/csv
 
 `sample_line` is **not sent to the microcontroller and never used as live data**. It is a representative line used by `validate` and `selftest` to prove that the field count/types match the expected protocol. Keep it updated when you change the layout. Delete neither the actual hardware reader nor the live serial flow uses this value.
 
-`readers.example.yaml` is simply the reset template. `freshinstall` restores `readers.yaml` from it so an accidental experimental configuration is not silently retained. Daily use only requires `readers.yaml`.
+`readers.starter.yaml` is simply the reset template. `freshinstall` restores `readers.yaml` from it so an accidental experimental configuration is not silently retained. Daily use only requires `readers.yaml`.
 
 ---
 
@@ -1947,12 +1982,12 @@ This version does not replay old database writes from CSV/ROOT automatically. Th
 
 ## 25. PowerShell launcher and host-reader process control
 
-`scripts/dashboard.ps1` offers the same command names as Bash:
+`dashboard.ps1` offers the same command names as Bash:
 
 ```powershell
-.\scripts\dashboard.ps1 start
-.\scripts\dashboard.ps1 status
-.\scripts\dashboard.ps1 resetscripts
+.\dashboard.ps1 start
+.\dashboard.ps1 status
+.\dashboard.ps1 resetscripts
 ```
 
 At its top, a `param` block uses `ValidateSet`. This lets PowerShell reject misspelled commands before it alters anything. The script resolves its own directory with `Split-Path`/`Resolve-Path`, the PowerShell equivalent of the Bash path setup.
@@ -1976,11 +2011,11 @@ $Process.Id | Set-Content $PidFile
 - `-ArgumentList` passes controlled arguments without constructing a command shell string.
 - `-WorkingDirectory` ensures relative project paths work.
 - `-RedirectStandardOutput` and `-RedirectStandardError` keep a persistent log.
-- `-PassThru` returns the started process, whose numeric identifier is saved to `reader/reader.pid`.
+- `-PassThru` returns the started process, whose numeric identifier is saved to `app/runtime/reader.pid`.
 
 Later `stop` reads that PID and asks Windows to stop the manager. The manager then stops its child readers. On macOS, Bash uses the same architecture through `nohup ... &`, `$!` (the background PID), and a PID file.
 
-On Windows a packaged `reader/bin/serial-reader.exe` may be used when supplied; otherwise the launcher creates `.venv` and installs Python requirements. The EXE is platform-specific, so build it on Windows. macOS packaging likewise must happen on macOS.
+On Windows a packaged `app/reader/bin/serial-reader.exe` may be used when supplied; otherwise the launcher creates `app/runtime/venv` and installs Python requirements. The EXE is platform-specific, so build it on Windows. macOS packaging likewise must happen on macOS.
 
 ### Complete `dashboard.ps1` function map
 
@@ -1991,8 +2026,8 @@ On Windows a packaged `reader/bin/serial-reader.exe` may be used when supplied; 
 | `Initialize-Environment` | Creates `.env` once with pinned images, random credentials, bucket, org, token, and `30d` retention. |
 | `Import-DotEnv` | Parses validated `NAME=value` lines into the current process environment; it does not execute `.env` as PowerShell code. |
 | `Test-Docker` | Verifies Docker Desktop daemon and Compose v2 are usable. |
-| `Invoke-Compose` | Central wrapper that always supplies the same `.env` and `compose.yaml`. |
-| `Install-HostReader` | Chooses packaged executables or creates `.venv` and installs dependencies. |
+| `Invoke-Compose` | Central wrapper that always supplies the same `.env` and `app/compose.yaml`. |
+| `Install-HostReader` | Chooses packaged executables or creates `app/runtime/venv` and installs dependencies. |
 | `Get-ManagerInvocation` | Returns executable plus controlled manager arguments. |
 | `Configure-Readers` | Enumerates COM ports and invokes interactive YAML configuration. |
 | `Test-ReaderConfiguration` | Runs manager validation, optionally checking actual ports. |
@@ -2002,7 +2037,8 @@ On Windows a packaged `reader/bin/serial-reader.exe` may be used when supplied; 
 | `Stop-Manager` | Creates the graceful stop file, waits, then force-stops only if necessary and removes stale state. |
 | `Start-All`, `Start-Services`, `Stop-All` | Implement full stack, database-only, and clean stop workflows. |
 | `Set-BucketRetention` | Applies the current `.env` retention to an existing default bucket through Influx CLI. |
-| `Restart-Readers` | Restarts only host acquisition processes. |
+| `Restart-Readers` | Regenerates the dashboards and restarts only host acquisition processes. |
+| `Update-Dashboard` | Runs the manager with `--write-dashboards grafana\dashboards`; on failure it only warns and keeps the previous dashboards. |
 | `Show-Status`, `Show-Logs`, `Show-Credentials` | Read-only operational inspection. |
 | `Invoke-SelfTest` | Runs all enabled reader self-tests. |
 | `Clear-Database` | Implements exact-confirmation `wipedatabase`, retaining `.env`, YAML and local files. |
@@ -2037,11 +2073,11 @@ Add another reader at the same indentation as `rtd`:
 Then run:
 
 ```bash
-./scripts/dashboard.sh validate
-./scripts/dashboard.sh resetscripts
+./dashboard.sh validate
+./dashboard.sh resetscripts
 ```
 
-Linux/Raspberry Pi generates a `lab-reader-scale` container. macOS/Windows add a second child reader under the one manager. Nothing needs to be added to `compose.yaml` manually.
+Linux/Raspberry Pi generates a `lab-reader-scale` container. macOS/Windows add a second child reader under the one manager. Nothing needs to be added to `app/compose.yaml` manually.
 
 ### B. Add another logical sensor to the current line
 
@@ -2085,7 +2121,7 @@ duplicate or leftover channels. If the device separates values with tabs, set
 
 ### C. Add a custom non-reader container
 
-Edit `compose.yaml` only for a service independent of serial-reader generation,
+Edit `app/compose.yaml` only for a service independent of serial-reader generation,
 such as an MQTT broker, Node-RED, API, report worker, reverse proxy, or another
 database. Before adding one, answer:
 
@@ -2098,7 +2134,7 @@ database. Before adding one, answer:
 4. Does it need InfluxDB? Inside Compose use `http://influxdb:8086`, never
    `localhost:8086`.
 5. Does it need a secret? Put the real value in ignored `.env` and its public
-   placeholder/name in `config/env.example`.
+   placeholder/name in `examples/env.example`.
 6. Does it depend on readiness? Add a healthcheck and
    `depends_on: condition: service_healthy` only for a real dependency.
 7. Which command/log/volume backup will diagnose and preserve it?
@@ -2122,16 +2158,16 @@ volumes:
   reports-data:
 ```
 
-Add `REPORT_WORKER_TOKEN` to `.env` and `config/env.example`, then validate and
+Add `REPORT_WORKER_TOKEN` to `.env` and `examples/env.example`, then validate and
 start only that service while developing it:
 
 ```bash
-docker compose --env-file .env -f compose.yaml config
-docker compose --env-file .env -f compose.yaml up -d report-worker
-docker compose --env-file .env -f compose.yaml logs -f report-worker
+docker compose --env-file .env -f app/compose.yaml config
+docker compose --env-file .env -f app/compose.yaml up -d report-worker
+docker compose --env-file .env -f app/compose.yaml logs -f report-worker
 ```
 
-Do not put a manually written reader service in `compose.yaml`; generated reader services belong in the overlay so they remain synchronized with `readers.yaml`.
+Do not put a manually written reader service in `app/compose.yaml`; generated reader services belong in the overlay so they remain synchronized with `readers.yaml`.
 
 ### D. Add a new output format or protocol
 
@@ -2144,20 +2180,22 @@ CSV, ROOT, and Influx are implemented as output sinks in `serial_reader.py`. A r
 | Path | Why it exists | Normally edited? |
 |---|---|---|
 | `config/readers.yaml` | Live acquisition configuration | Yes |
-| `config/readers.example.yaml` | Fresh-install template | Usually no |
-| `config/generated.linux.yaml` | Generated Compose reader overlay | Never manually |
+| `examples/readers.starter.yaml` | Default setup and fresh-install template | Usually no |
+| `app/runtime/generated.linux.yaml` | Generated Compose reader overlay | Never manually |
 | `data/csv/` | CSV acquisition files | Data only |
 | `data/root/` | ROOT acquisition files | Data only |
-| `logs/` | Manager/readers console logs on host systems | Inspect only |
-| `grafana/provisioning/` | Datasource and dashboard-provider definitions | Rarely |
-| `grafana/dashboards/` | Dashboard JSON: overview and one graph per sensor | Optional, or edit/save in Grafana UI |
-| `reader/Dockerfile` | Repeatable Linux/RPi reader image | Only dependency/runtime changes |
-| `tests/` | Automated checks of reader/config/lifecycle behavior | Run, do not modify for normal deployment |
-| `scripts/tools/` | Non-runtime scaffolding helpers | Only when creating a new empty project shell |
+| `app/runtime/logs/` | Manager/readers console logs on host systems | Inspect only |
+| `app/grafana/provisioning/` | Datasource and dashboard-provider definitions | Rarely |
+| `app/grafana/dashboards/` | Dashboard JSON generated from `readers.yaml` | Do not edit; use Grafana **Save as** or add another JSON file |
+| `app/reader/Dockerfile` | Repeatable Linux/RPi reader image | Only dependency/runtime changes |
+| `app/tests/` | Automated checks of reader/config/lifecycle behavior | Run, do not modify for normal deployment |
+| `app/tools/` | Packaging and external-drive scripts | Only for those optional tasks |
+| `app/runtime/` | Everything the launcher creates (venv, logs, PID/stop files, generated overlay) | Never; ignored by git |
+| `examples/` | Ready-to-copy `readers.yaml` setups and `env.example` | Copy from; never loaded |
 | `docs/IMPLEMENTATION_GUIDE.md` | The one authoritative install/architecture/operations/source guide | Read/update with project changes |
 | `docs/VALIDATION.md` | Test commands, results, and target acceptance work | Update after verification |
 
-`data/` is deliberately independent from Docker named volumes. The external-drive scripts safely replace `data` with a symbolic link to an external disk, while Docker continues mounting `./data` into each reader. `remove_external_data.sh` uses `unlink` to remove only the link and then restores the original SD-card folder; it never deletes the external drive’s files.
+`data/` is deliberately independent from Docker named volumes. The external-drive scripts safely replace `data` with a symbolic link to an external disk, while Docker continues mounting the project `data/` folder (`../data` from `app/`) into each reader. `remove_external_data.sh` uses `unlink` to remove only the link and then restores the original SD-card folder; it never deletes the external drive’s files.
 
 ---
 
@@ -2165,20 +2203,20 @@ CSV, ROOT, and Influx are implemented as output sinks in `serial_reader.py`. A r
 
 The reader stores one Influx point per channel. A point has tags such as `setup`, `sensor`, `channel`, and `unit`, plus the numeric field `value`. Grafana uses Flux to select the desired series.
 
-The starter time-series panel uses this query:
+Each generated graph uses a query of this form (section 11 shows how it is built
+from `readers.yaml`):
 
 ```flux
 from(bucket: v.defaultBucket)
   |> range(start: v.timeRangeStart, stop: v.timeRangeStop)
-  |> filter(fn: (r) => r._measurement =~ /^${measurement:regex}$/)
-  |> filter(fn: (r) => r._field == "value")
-  |> filter(fn: (r) => r.setup =~ /^${setup:regex}$/)
-  |> filter(fn: (r) => r.sensor =~ /^${sensor:regex}$/)
+  |> filter(fn: (r) => r._measurement == "arduino_data" and r._field == "value")
+  |> filter(fn: (r) => r.setup == "rtd_setup")
+  |> filter(fn: (r) => (r.sensor == "RTD1" and contains(value: r.channel, set: ["raw", "ratio"])))
   |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)
   |> yield(name: "series")
 ```
 
-`v.defaultBucket` comes from the provisioned datasource; it avoids hard-coding `sensors` in every panel. `v.timeRangeStart`/`v.timeRangeStop` are the dashboard time picker. `${measurement:regex}`, `${setup:regex}`, and `${sensor:regex}` are dashboard variables: the `=~ /^...$/` form supports their **All** and multi-select options. `_field == "value"` selects the numeric field used by all reader channels.
+`v.defaultBucket` comes from the provisioned datasource; it avoids hard-coding `sensors` in every panel. `v.timeRangeStart`/`v.timeRangeStop` are the dashboard time picker. The measurement, setup, sensor, and channel names are written into the query by the generator, so each graph shows exactly the channels currently in `readers.yaml`. `_field == "value"` selects the numeric field used by all reader channels. The latest-values panel next to each graph ends with `|> last()` instead.
 
 `aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)` adapts the display resolution to the visible time range. It returns the last acquired value in each display window, preserves trends without asking Grafana to draw every high-rate raw point, and does not create artificial empty records. `yield(name: "series")` explicitly returns the final table to Grafana.
 
@@ -2251,13 +2289,13 @@ you run dashboard.sh start
   -> dashboard.sh exits; Docker continues running the containers
 ```
 
-On macOS and Windows, Docker Desktop still runs InfluxDB and Grafana in detached containers, but the host owns serial ports. The launcher starts `reader_manager.py` as a detached host process (`nohup ... &` on macOS; `Start-Process` on Windows), records its PID in `reader/reader.pid`, and writes its terminal output to `logs/reader-manager.log`. The manager launches/supervises one child reader per enabled physical port.
+On macOS and Windows, Docker Desktop still runs InfluxDB and Grafana in detached containers, but the host owns serial ports. The launcher starts `reader_manager.py` as a detached host process (`nohup ... &` on macOS; `Start-Process` on Windows), records its PID in `app/runtime/reader.pid`, and writes its terminal output to `app/runtime/logs/reader-manager.log`. The manager launches/supervises one child reader per enabled physical port.
 
 This is why `dashboard.sh logs` works after the original command exits: it attaches to existing container log streams using `docker compose logs -f`; it does not need the original terminal to remain open.
 
 ---
 
-## 32. Complete `scripts/dashboard.sh` function map
+## 32. Complete `dashboard.sh` function map
 
 The Bash launcher is a small command-line program. Its final `case` statement maps the word you type to one function. No function is hidden; the following table covers each one.
 
@@ -2270,24 +2308,25 @@ The Bash launcher is a small command-line program. Its final `case` statement ma
 | `init_env` | Creates `.env` only once, sets permissions `600` | Creates first-run credentials while preventing accidental reuse/overwrite |
 | `load_env` | Parses every valid `NAME=value` line, exports variables, validates images/retention | Makes the same configuration available to Bash and Compose without executing `.env` as shell code |
 | `require_docker` | Verifies Docker CLI, daemon, and Compose v2 | Gives a direct error instead of a later obscure Compose failure |
-| `compose_base` | Calls Compose with `.env` and `compose.yaml` | Defines InfluxDB/Grafana operations once |
+| `compose_base` | Calls Compose with `.env` and `app/compose.yaml` | Defines InfluxDB/Grafana operations once |
 | `compose_linux` | Calls base Compose plus `generated.linux.yaml` | Adds one generated serial-reader service per enabled reader |
-| `build_reader_image` | Runs `docker build --tag lab-dashboard-reader:local reader/` | Packages Python and dependencies reproducibly for Linux/RPi readers |
+| `build_reader_image` | Runs `docker build --tag lab-dashboard-reader:local app/reader/` | Packages Python and dependencies reproducibly for Linux/RPi readers |
 | `host_ports` | Lists likely serial device names on Linux/RPi/macOS | Supplies choices to interactive configuration |
-| `prepare_host_python` | Creates `.venv` and installs reader requirements when no packaged binary exists | Keeps macOS host Python dependencies isolated from system Python |
-| `manager_command` | Selects packaged manager executable or `.venv` Python manager | Gives both host approaches one common interface |
+| `prepare_host_python` | Creates `app/runtime/venv` and installs reader requirements when no packaged binary exists | Keeps macOS host Python dependencies isolated from system Python |
+| `manager_command` | Selects packaged manager executable or `app/runtime/venv` Python manager | Gives both host approaches one common interface |
 | `configure_readers` | Calls the manager’s interactive YAML editor, passing discovered ports | Lets you select port, baud, enabled state, CSV/ROOT without editing syntax manually |
 | `generate_linux_compose` | Calls manager `--print-compose`, writes generated overlay, checks enabled device paths/permissions | Keeps Docker reader services exactly synchronized with `readers.yaml` |
 | `wait_influx` | Polls `http://localhost:8086/health` for up to 90 seconds | Avoids starting host readers before the database is ready |
 | `manager_running` | Tests the saved PID with `kill -0` | Checks whether the host manager still exists without sending it a signal |
 | `start_host_manager` | Starts macOS manager through `nohup`, captures log/PID, checks it survived one second | Runs host serial readers after Docker database services are ready |
 | `stop_host_manager` | Sends normal `TERM`, waits, then uses `KILL` only if necessary; removes PID file | Gives readers a chance to flush CSV/ROOT before forced termination |
-| `start_all` | Linux: generate overlay + detached Compose. macOS: detached base Compose + host manager | Implements the normal `start` command |
+| `update_dashboard` | Runs the manager with `--write-dashboards` (in the reader image on Linux, on the host on macOS); on failure it only warns | Keeps the Grafana dashboards synchronized with `readers.yaml` |
+| `start_all` | Regenerates the dashboards. Linux: generate overlay + detached Compose. macOS: detached base Compose + host manager | Implements the normal `start` command |
 | `stop_all` | Stops host manager if applicable, then `compose down --remove-orphans` | Stops processes/containers but preserves named volumes and `data/` |
-| `start_services` | Starts only `influxdb` and `grafana` | Lets you inspect database/dashboard before connecting hardware |
+| `start_services` | Regenerates the dashboards; starts only `influxdb` and `grafana` | Lets you inspect database/dashboard before connecting hardware |
 | `apply_retention` | Uses `docker exec` and Influx CLI to update existing default bucket retention | `.env` init variables affect only first creation; this updates an already-created bucket |
 | `validate_readers` | Runs manager validation without opening a port or writing data | Catches YAML/field/sample-line errors safely |
-| `reset_readers` | Linux: recreates only generated reader services. macOS: restarts host manager | Applies reader code/YAML changes without resetting InfluxDB/Grafana |
+| `reset_readers` | Regenerates the dashboards. Linux: recreates only generated reader services. macOS: restarts host manager | Applies reader code/YAML changes without resetting InfluxDB/Grafana |
 | `status` | Displays Compose status plus host-manager PID when applicable | Shows which components are actually running |
 | `reader_logs` | Follows only generated reader container logs or host manager log | Focused diagnosis for acquisition problems |
 | `all_logs` | Follows all Compose logs | Diagnoses database, Grafana, and readers together |
@@ -2307,7 +2346,7 @@ case "${1:-help}" in
 esac
 ```
 
-`${1:-help}` means “first argument, or `help` if none was supplied.” `;;` ends one branch. Thus `./scripts/dashboard.sh start` calls `start_all`; `./scripts/dashboard.sh` prints help.
+`${1:-help}` means “first argument, or `help` if none was supplied.” `;;` ends one branch. Thus `./dashboard.sh start` calls `start_all`; `./dashboard.sh` prints help.
 
 ### Important shell syntax used in the launcher
 
@@ -2316,7 +2355,7 @@ esac
 "${array[@]}"                 # passes each array element as one safe argument
 while IFS= read -r line; do    # reads a full line without trimming backslashes
 command >file 2>&1 &           # redirect output/error, run in background
-echo $! > reader/reader.pid    # save the PID of that background command
+echo $! > app/runtime/reader.pid    # save the PID of that background command
 ```
 
 The script uses arrays for commands such as Docker/manager arguments. This is safer than building one quoted text string because a path with spaces remains one argument and configuration cannot be accidentally interpreted as shell syntax.
@@ -2325,9 +2364,9 @@ The script uses arrays for commands such as Docker/manager arguments. This is sa
 
 ## 33. Every project configuration/artifact and how it is used
 
-### `.env` and `config/env.example`
+### `.env` and `examples/env.example`
 
-`.env` is generated locally by `init`; `config/env.example` is only a public/template reference. `.gitignore` excludes the real `.env` because it contains passwords and the InfluxDB token.
+`.env` is generated locally by `init`; `examples/env.example` is only a public/template reference. `.gitignore` excludes the real `.env` because it contains passwords and the InfluxDB token.
 
 ```dotenv
 INFLUX_IMAGE=influxdb:2.9.1
@@ -2343,11 +2382,11 @@ GRAFANA_PASSWORD=<generated>
 ```
 
 - Image values choose exact tested image tags. Change only after checking an available compatible tag.
-- `INFLUX_RETENTION` is used while the bucket is first created. Later edits require `./scripts/dashboard.sh retention` because changing text in `.env` cannot alter an already-created bucket by itself.
+- `INFLUX_RETENTION` is used while the bucket is first created. Later edits require `./dashboard.sh retention` because changing text in `.env` cannot alter an already-created bucket by itself.
 - `INFLUX_TOKEN` authenticates writers and Grafana’s datasource; it is not something you type into a normal Grafana plot. The provisioned datasource receives it automatically.
 - `chmod 600 .env` means only the project owner can read/write it on Unix-like systems.
 
-### `compose.yaml`
+### `app/compose.yaml`
 
 This is not an installation script. It is a declarative request to Docker: “these services, images, environment variables, volumes, network ports, health rules, and dependencies should exist.” Compose compares that request with Docker’s current state and creates/starts what is missing.
 
@@ -2361,9 +2400,9 @@ volumes:                        # persistent Docker-managed storage
 
 The `influxdb-data`, `influxdb-config`, and `grafana-data` named volumes persist after `stop`; they disappear only with destructive `wipedatabase`/`freshinstall` or an explicit Docker volume removal. This is why deleting only a project directory does not guarantee removal of old measurements.
 
-### `config/readers.yaml` and `config/readers.example.yaml`
+### `config/readers.yaml` and `examples/readers.starter.yaml`
 
-`readers.yaml` is the one live acquisition configuration file. `readers.example.yaml` is a known-clean copy used only by `freshinstall` to rebuild a new configuration state.
+`readers.yaml` is the one live acquisition configuration file. `readers.starter.yaml` is a known-clean copy used only by `freshinstall` to rebuild a new configuration state.
 
 ```yaml
 defaults:                       # inherited by every reader unless overridden
@@ -2404,7 +2443,7 @@ A reader may also set its own `delimiter`. With the extra fields above,
 
 `output_basename` controls only output file prefixes; it is validated so it cannot escape `data/csv` or `data/root`. `setup`, reader/sensor names, field names, and units become Influx tags/metadata and Grafana labels, so choose stable clear names. Renaming a field or moving it to another sensor creates a new series; the old one stays in InfluxDB until retention removes it. Use `plot: false` or `skip: true` to hide or drop a value instead.
 
-### `reader/Dockerfile` and dependency files
+### `app/reader/Dockerfile` and dependency files
 
 The Dockerfile defines the local reader image:
 
@@ -2419,7 +2458,7 @@ COPY serial_reader.py reader_manager.py ./
 
 `FROM` chooses a compact Linux Python base. `ENV` disables `.pyc` files and makes log output immediately visible to Docker. `WORKDIR` makes `/app` the default directory. `COPY` copies files into the image; `RUN` happens during image build, not every reading. The final `CMD` only provides a harmless default; Compose/manager supplies the actual reader command.
 
-`reader/requirements.txt` is the runtime package contract:
+`app/reader/requirements.txt` is the runtime package contract:
 
 | Package | Purpose |
 |---|---|
@@ -2441,26 +2480,26 @@ COPY serial_reader.py reader_manager.py ./
 
 Section 11 is the authoritative, line-by-line explanation of this chain. In
 short: datasource YAML creates UID `influxdb-main`; provider YAML points Grafana
-at its mounted dashboard directory; JSON with UIDs `serial-sensor-overview` and
-`serial-sensor-groups` defines variables, panels, layout and queries; matching datasource UID references
+at its mounted dashboard directory; JSON files generated from `readers.yaml`
+(UID `serial-sensor-overview` plus one per other `dashboard:` name) define
+panels, layout and queries; matching datasource UID references
 join them. Keep credentials in `.env`, never dashboard JSON.
 
 ### Other executable scripts
 
 | Script | Use |
 |---|---|
-| `scripts/dashboard.ps1` | Windows equivalent of dashboard commands. Uses Docker Desktop for Influx/Grafana and host reader manager for COM ports. |
-| `scripts/package_reader_mac.sh` | On macOS, builds PyInstaller `serial-reader-macos` and `reader-manager-macos` into `reader/bin/`. |
-| `scripts/package_reader_windows.ps1` | On Windows, builds `.exe` reader/manager binaries into `reader/bin/`. |
-| `scripts/use_external_data.sh` | Safely redirects project `data/` to a mounted external drive using a symbolic link, only after readers stop. |
-| `scripts/remove_external_data.sh` | Safely removes that link and restores the saved local data directory; it does not delete external-drive files. |
-| `scripts/tools/scaffold_empty_project.sh` / `.ps1` | Creates an empty folder/file skeleton for a future deployment. It does not populate working code. |
+| `dashboard.ps1` | Windows equivalent of dashboard commands. Uses Docker Desktop for Influx/Grafana and host reader manager for COM ports. |
+| `app/tools/package_reader_mac.sh` | On macOS, builds PyInstaller `serial-reader-macos` and `reader-manager-macos` into `app/reader/bin/`. |
+| `app/tools/package_reader_windows.ps1` | On Windows, builds `.exe` reader/manager binaries into `app/reader/bin/`. |
+| `app/tools/use_external_data.sh` | Safely redirects project `data/` to a mounted external drive using a symbolic link, only after readers stop. |
+| `app/tools/remove_external_data.sh` | Safely removes that link and restores the saved local data directory; it does not delete external-drive files. |
 
 ### Tests and documentation
 
-`tests/test_reader.py` tests line parsing (including delimiters and
+`app/tests/test_reader.py` tests line parsing (including delimiters and
 `plot`/`skip` layouts), types, outputs, ROOT trees, InfluxDB channel selection,
-and self-test behavior. `tests/test_reader_manager.py` tests YAML validation
+and self-test behavior. `app/tests/test_reader_manager.py` tests YAML validation
 (including `delimiter`, `plot`, `skip`, and disabled-sensor columns) and
 generated services. Shell smoke tests cover fresh-install, database-wipe, and
 external-drive safety. `docs/VALIDATION.md` records validation evidence; this

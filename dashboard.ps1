@@ -4,20 +4,31 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$ProjectDir = (Resolve-Path (Join-Path $ScriptDir "..")).Path
+# Project layout:
+#   dashboard.ps1 / dashboard.sh   launchers (this file)
+#   config\readers.yaml            the one file users edit
+#   examples\                      copy-from examples; readers.starter.yaml is the reset template
+#   data\                          CSV/ROOT output
+#   app\                           code, Compose, Grafana files, tools, tests
+#   app\runtime\                   everything the launcher creates (venv, logs, PID, generated files)
+$ProjectDir = (Resolve-Path (Split-Path -Parent $MyInvocation.MyCommand.Path)).Path
+$AppDir = Join-Path $ProjectDir "app"
+$RuntimeDir = Join-Path $AppDir "runtime"
+$ReaderDir = Join-Path $AppDir "reader"
 $EnvFile = Join-Path $ProjectDir ".env"
+$EnvTemplate = Join-Path $ProjectDir "examples\env.example"
 $ReadersConfig = Join-Path $ProjectDir "config\readers.yaml"
-$ReadersTemplate = Join-Path $ProjectDir "config\readers.example.yaml"
-$ComposeFile = Join-Path $ProjectDir "compose.yaml"
-$PidFile = Join-Path $ProjectDir "reader\reader.pid"
-$ManagerStopFile = Join-Path $ProjectDir "reader\manager.stop"
-$ManagerLog = Join-Path $ProjectDir "logs\reader-manager.log"
-$ManagerErrorLog = Join-Path $ProjectDir "logs\reader-manager.error.log"
-$ManagerExe = Join-Path $ProjectDir "reader\bin\reader-manager.exe"
-$ReaderExe = Join-Path $ProjectDir "reader\bin\serial-reader.exe"
-$VenvDir = Join-Path $ProjectDir ".venv"
+$ReadersTemplate = Join-Path $ProjectDir "examples\readers.starter.yaml"
+$ComposeFile = Join-Path $AppDir "compose.yaml"
+$PidFile = Join-Path $RuntimeDir "reader.pid"
+$ManagerStopFile = Join-Path $RuntimeDir "manager.stop"
+$ManagerLog = Join-Path $RuntimeDir "logs\reader-manager.log"
+$ManagerErrorLog = Join-Path $RuntimeDir "logs\reader-manager.error.log"
+$ManagerExe = Join-Path $ReaderDir "bin\reader-manager.exe"
+$ReaderExe = Join-Path $ReaderDir "bin\serial-reader.exe"
+$VenvDir = Join-Path $RuntimeDir "venv"
 Set-Location $ProjectDir
+New-Item -ItemType Directory -Force (Join-Path $RuntimeDir "logs") | Out-Null
 
 function New-RandomHex([int]$Bytes) {
     $Buffer = New-Object byte[] $Bytes
@@ -107,18 +118,18 @@ function Invoke-Compose([Parameter(ValueFromRemainingArguments=$true)][string[]]
 function Install-HostReader {
     if ((Test-Path $ManagerExe) -and (Test-Path $ReaderExe)) { return }
     if (!(Get-Command python -ErrorAction SilentlyContinue)) {
-        throw "Python 3.10+ is required unless reader-manager.exe and serial-reader.exe are in reader\bin."
+        throw "Python 3.10+ is required unless reader-manager.exe and serial-reader.exe are in app\reader\bin."
     }
     if (!(Test-Path $VenvDir)) { python -m venv $VenvDir }
     $Python = Join-Path $VenvDir "Scripts\python.exe"
-    & $Python -m pip install --disable-pip-version-check --requirement reader\requirements.txt
+    & $Python -m pip install --disable-pip-version-check --requirement (Join-Path $ReaderDir "requirements.txt")
     if ($LASTEXITCODE -ne 0) { throw "Reader dependency installation failed." }
 }
 
 function Get-ManagerInvocation {
     if ((Test-Path $ManagerExe) -and (Test-Path $ReaderExe)) { return @{ Program = $ManagerExe; Prefix = @() } }
     $Python = Join-Path $VenvDir "Scripts\python.exe"
-    return @{ Program = $Python; Prefix = @("reader\reader_manager.py") }
+    return @{ Program = $Python; Prefix = @("app\reader\reader_manager.py") }
 }
 
 function Configure-Readers {
@@ -167,7 +178,7 @@ function Start-Manager {
     $Invocation = Get-ManagerInvocation
     $Arguments = @($Invocation.Prefix) + @(
         "--config", "config\readers.yaml", "--project-root", ".", "--check-ports", "--run",
-        "--manager-stop-file", "reader\manager.stop"
+        "--manager-stop-file", "app\runtime\manager.stop"
     )
     Remove-Item $ManagerStopFile -Force -ErrorAction SilentlyContinue
     $Process = Start-Process -FilePath $Invocation.Program -ArgumentList $Arguments -WorkingDirectory $ProjectDir -RedirectStandardOutput $ManagerLog -RedirectStandardError $ManagerErrorLog -PassThru
@@ -194,19 +205,40 @@ function Stop-Manager {
     Remove-Item $PidFile, $ManagerStopFile -Force -ErrorAction SilentlyContinue
 }
 
+# Rebuild the Grafana dashboards from readers.yaml: one dashboard per reader
+# `dashboard:` name, one graph + latest values per sensor or shared sensor title.
+# Generated dashboards no reader uses any more are removed. Grafana reloads the
+# files within ~30 seconds. A failure only warns, so services and readers still start.
+function Update-Dashboard {
+    try {
+        Install-HostReader
+        $Invocation = Get-ManagerInvocation
+        $Arguments = @($Invocation.Prefix) + @(
+            "--config", "config\readers.yaml", "--project-root", ".",
+            "--write-dashboards", "app\grafana\dashboards"
+        )
+        & $Invocation.Program @Arguments
+        if ($LASTEXITCODE -ne 0) { throw "reader manager exit code $LASTEXITCODE" }
+    } catch {
+        Write-Warning "Grafana dashboards were not updated from readers.yaml; the previous ones are kept. ($_)"
+    }
+}
+
 function Start-All {
     Test-Docker; Import-DotEnv
+    Update-Dashboard
     Invoke-Compose config *> $null
     Invoke-Compose up -d --remove-orphans
     Wait-Influx
     Start-Manager
     Write-Host "Grafana:  http://localhost:3000"
     Write-Host "InfluxDB: http://localhost:8086"
-    Write-Host "Run '.\scripts\dashboard.ps1 status' to see the reader manager."
+    Write-Host "Run '.\dashboard.ps1 status' to see the reader manager."
 }
 
 function Start-Services {
     Test-Docker; Import-DotEnv
+    Update-Dashboard
     Invoke-Compose config *> $null
     Invoke-Compose up -d influxdb grafana
     Wait-Influx
@@ -245,7 +277,7 @@ function Set-BucketRetention {
 }
 
 function Stop-All { Import-DotEnv; Stop-Manager; Invoke-Compose down --remove-orphans }
-function Restart-Readers { Stop-Manager; Start-Manager }
+function Restart-Readers { Update-Dashboard; Stop-Manager; Start-Manager }
 
 function Show-Status {
     Import-DotEnv; Invoke-Compose ps
@@ -300,7 +332,8 @@ WARNING: freshinstall removes:
   - all InfluxDB and Grafana volumes/data;
   - .env credentials and generated state;
   - config\readers.yaml customizations;
-  - launcher logs, PID files, and managed virtual environments.
+  - everything under app\runtime\: launcher logs, PID files, generated files,
+    and managed virtual environments.
 
 It preserves only local acquisition files under:
   $ProjectDir\data\
@@ -319,7 +352,7 @@ Downloaded Grafana/InfluxDB images are kept as a reusable Docker cache.
     }
     Stop-Manager
 
-    $CleanupEnv = Join-Path $ProjectDir "config\env.example"
+    $CleanupEnv = $EnvTemplate
     if ((Test-Path $EnvFile) -and ((Get-Item $EnvFile).Length -gt 0)) {
         $CleanupEnv = $EnvFile
     }
@@ -352,19 +385,21 @@ Downloaded Grafana/InfluxDB images are kept as a reusable Docker cache.
     & docker network rm lab-dashboard_default *> $null
     & docker image rm lab-dashboard-reader:local *> $null
 
-    Remove-Item `
-        $EnvFile, `
-        (Join-Path $ProjectDir "config\generated.linux.yaml"), `
-        $PidFile, `
-        $ManagerStopFile `
-        -Force -ErrorAction SilentlyContinue
-
+    Remove-Item $EnvFile -Force -ErrorAction SilentlyContinue
+    # Everything the launcher created lives in app\runtime\ (keep its .gitkeep).
+    Get-ChildItem $RuntimeDir -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -ne ".gitkeep" } |
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    # Leftovers from the earlier layout (scripts\, logs\, .venv at the top level).
     foreach ($Path in @(
-        $VenvDir,
+        (Join-Path $ProjectDir ".venv"),
         (Join-Path $ProjectDir ".build-venv"),
         (Join-Path $ProjectDir "build"),
         (Join-Path $ProjectDir "dist"),
-        (Join-Path $ProjectDir "logs")
+        (Join-Path $ProjectDir "logs"),
+        (Join-Path $ProjectDir "config\generated.linux.yaml"),
+        (Join-Path $ProjectDir "reader\reader.pid"),
+        (Join-Path $ProjectDir "reader\manager.stop")
     )) {
         Remove-Item $Path -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -372,13 +407,13 @@ Downloaded Grafana/InfluxDB images are kept as a reusable Docker cache.
         Remove-Item -Force -ErrorAction SilentlyContinue
 
     foreach ($Directory in @(
-        (Join-Path $ProjectDir "logs"),
+        (Join-Path $RuntimeDir "logs"),
         (Join-Path $ProjectDir "data\csv"),
         (Join-Path $ProjectDir "data\root")
     )) {
         New-Item -ItemType Directory -Force $Directory | Out-Null
     }
-    New-Item -ItemType File -Force (Join-Path $ProjectDir "logs\.gitkeep") |
+    New-Item -ItemType File -Force (Join-Path $RuntimeDir ".gitkeep") |
         Out-Null
     Copy-Item $ReadersTemplate $ReadersConfig -Force
     Initialize-Environment
@@ -390,15 +425,15 @@ Downloaded Grafana/InfluxDB images are kept as a reusable Docker cache.
     Write-Host "Reset reader configuration from: $ReadersTemplate"
     Write-Host ""
     Write-Host "Next:"
-    Write-Host "  .\scripts\dashboard.ps1 configure"
-    Write-Host "  .\scripts\dashboard.ps1 validate"
-    Write-Host "  .\scripts\dashboard.ps1 selftest"
-    Write-Host "  .\scripts\dashboard.ps1 start"
+    Write-Host "  .\dashboard.ps1 configure"
+    Write-Host "  .\dashboard.ps1 validate"
+    Write-Host "  .\dashboard.ps1 selftest"
+    Write-Host "  .\dashboard.ps1 start"
 }
 
 function Show-Help {
 @"
-Usage: .\scripts\dashboard.ps1 init|configure|validate|startservices|start|stop|restartall|resetscripts|logs|alllogs|status|credentials|retention|selftest|wipedatabase|freshinstall
+Usage: .\dashboard.ps1 init|configure|validate|startservices|start|stop|restartall|resetscripts|logs|alllogs|status|credentials|retention|selftest|wipedatabase|freshinstall
   init          generate InfluxDB/Grafana credentials in .env
   configure     enable readers; select each COM port, baudrate, and CSV/ROOT output
   validate      validate reader YAML without opening COM ports
@@ -406,7 +441,7 @@ Usage: .\scripts\dashboard.ps1 init|configure|validate|startservices|start|stop|
   start         start databases plus every enabled reader
   stop          stop everything without deleting data
   restartall    stop and start the complete stack
-  resetscripts  restart only enabled readers
+  resetscripts  restart only enabled readers and refresh the Grafana dashboards
   logs          follow all reader logs
   alllogs       follow InfluxDB and Grafana logs
   status        show databases and reader-manager status

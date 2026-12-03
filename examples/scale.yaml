@@ -1,0 +1,34 @@
+# A scale on its own USB port sending "raw,weight" at 9600 baud.
+# Its graphs go to their own Grafana dashboard, "Scale".
+# Weight is plotted; the raw count is saved to CSV only (plot: false).
+# To use: cp examples/scale.yaml config/readers.yaml, set `port:` for your device,
+# then ./dashboard.sh validate, ./dashboard.sh selftest, ./dashboard.sh resetscripts
+
+defaults:
+  delimiter: comma   # comma, tab, semicolon, space, or auto
+  baudrate: 115200
+  outputs: [csv, root]
+  measurement: arduino_data
+  root_batch_size: 64
+  csv_rotate_hours: 24
+  root_rotate_hours: 24
+  device_reset_seconds: 2
+
+readers:
+  scale:
+    enabled: true
+    dashboard: Scale
+    port: /dev/ttyUSB0
+    baudrate: 9600
+    output_basename: scale_data
+    outputs: [csv]
+    setup: scale_setup
+    sample_line: "12345,125.5"
+    sensors:
+      Scale:
+        enabled: true
+        title: Weight
+        channels: 2
+        fields:
+          - {name: raw, type: int, unit: count, plot: false}
+          - {name: weight, unit: g}

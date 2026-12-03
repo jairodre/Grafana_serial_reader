@@ -1,0 +1,24 @@
+# Examples
+
+Ready-to-copy versions of `config/readers.yaml`. Nothing in this folder is
+loaded by the system; it is only here to read and copy from.
+
+To use one, copy it over your configuration, set `port:` for your device, and
+apply it:
+
+```bash
+cp examples/current-sensor-tab-11-values.yaml config/readers.yaml
+./dashboard.sh validate
+./dashboard.sh selftest
+./dashboard.sh resetscripts      # or ./dashboard.sh start
+```
+
+| File | What it shows |
+|---|---|
+| `readers.starter.yaml` | The default setup (one RTD reader enabled, scale and OPC4 disabled). `freshinstall` resets `config/readers.yaml` to this file. |
+| `current-sensor-tab-11-values.yaml` | One device, 11 tab-separated values grouped into three graphs with `title`; two unused columns ignored with `skip: true`. |
+| `scale.yaml` | A 9600-baud scale, CSV files only, the raw value kept out of Grafana with `plot: false`, on its own `Scale` dashboard. |
+| `two-devices-two-dashboards.yaml` | Two devices on two ports, each on its own Grafana dashboard via `dashboard:`. |
+| `env.example` | What the private `.env` contains. Not copied: `./dashboard.sh init` creates `.env` with unique passwords. |
+
+See the main `README.md` and `docs/IMPLEMENTATION_GUIDE.md` for every setting.

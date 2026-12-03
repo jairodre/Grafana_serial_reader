@@ -58,13 +58,13 @@ Linux, Raspberry Pi, or macOS:
 ```bash
 unzip lab-dashboard.zip
 cd lab-dashboard
-chmod +x scripts/*.sh scripts/tools/*.sh
+chmod +x dashboard.sh app/tools/*.sh   # only needed if unpacking lost the permissions
 
-./scripts/dashboard.sh init
-./scripts/dashboard.sh configure
-./scripts/dashboard.sh validate
-./scripts/dashboard.sh selftest
-./scripts/dashboard.sh start
+./dashboard.sh init
+./dashboard.sh configure
+./dashboard.sh validate
+./dashboard.sh selftest
+./dashboard.sh start
 ```
 
 Windows PowerShell:
@@ -74,30 +74,30 @@ Expand-Archive .\lab-dashboard.zip -DestinationPath .
 Set-Location .\lab-dashboard
 Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 
-.\scripts\dashboard.ps1 init
-.\scripts\dashboard.ps1 configure
-.\scripts\dashboard.ps1 validate
-.\scripts\dashboard.ps1 selftest
-.\scripts\dashboard.ps1 start
+.\dashboard.ps1 init
+.\dashboard.ps1 configure
+.\dashboard.ps1 validate
+.\dashboard.ps1 selftest
+.\dashboard.ps1 start
 ```
 
 Open:
 
-- Grafana: `http://localhost:3000`, then **Dashboards → Serial Sensors**:
-  **Serial Sensor Overview** (every channel in one graph) or
-  **Serial Sensors by Group** (one graph per sensor)
+- Grafana: `http://localhost:3000`, then **Dashboards → Serial Sensors →
+  Serial Sensor Overview** (one graph and one latest-values panel per sensor),
+  or the dashboard named by a reader's `dashboard:` setting
 - InfluxDB: `http://localhost:8086`
 
 Show generated credentials and token location:
 
 ```bash
-./scripts/dashboard.sh credentials
+./dashboard.sh credentials
 ```
 
 or:
 
 ```powershell
-.\scripts\dashboard.ps1 credentials
+.\dashboard.ps1 credentials
 ```
 
 ## What to edit
@@ -107,10 +107,13 @@ There are two live configuration files:
 | File | Purpose |
 |---|---|
 | `.env` | Generated image tags, Influx/Grafana credentials, org, default bucket, token, and retention |
-| `config/readers.yaml` | Reader enablement, port, baud, output mode, rotations, sample line, sensors, fields, units, and optional numeric types |
+| `config/readers.yaml` | Reader enablement, port, baud, delimiter, output mode, rotations, sample line, sensors, graph titles, dashboard names, fields, units, `plot`/`skip`, and optional numeric types |
 
-Do not edit generated `config/generated.linux.yaml`; it is recreated from
+Do not edit generated `app/runtime/generated.linux.yaml`; it is recreated from
 `config/readers.yaml`.
+
+To start from a ready-made setup, copy one of the files in `examples/` over
+`config/readers.yaml` (see `examples/README.md` for what each one shows).
 
 One top-level reader means one physical serial port. Several logical sensors may
 share that reader when all values arrive in the same line. Several physical
@@ -145,8 +148,39 @@ readers:
           - {name: spare, skip: true}                 # in the line, but ignored everywhere
 ```
 
-To plot groups of values on separate graphs, make each group its own sensor
-and open the **Serial Sensors by Group** dashboard (one graph per sensor).
+### Graphs in Grafana
+
+The **Serial Sensor Overview** dashboard is generated from `readers.yaml` on
+`start`, `startservices`, and `resetscripts`: one graph plus a latest-values
+panel per sensor, titled with the sensor name, with legend names such as
+`L2T/L2 Total`. Give several sensors the same `title` to share one graph:
+
+```yaml
+      L2:
+        enabled: true
+        title: Line 2 currents
+        channels: 3
+        fields: [...]
+      L2T:
+        enabled: true
+        title: Line 2 currents   # same graph as L2
+        channels: 1
+        fields: [...]
+```
+
+Each reader is a section of the dashboard. To give a reader its own dashboard,
+set `dashboard:` on it; readers with the same name share one dashboard:
+
+```yaml
+  scale:
+    enabled: true
+    dashboard: Scale         # Dashboards → Serial Sensors → Scale
+    port: /dev/ttyACM1
+```
+
+Dashboards no reader uses any more are removed. Changes saved to a generated
+dashboard in Grafana are replaced when it is regenerated; use **Save as** for a
+custom copy.
 
 Every field is one value of the line, in order. `skip: true` and sensors with
 `enabled: false` still count as columns, so you can hide or drop values without
@@ -154,16 +188,16 @@ moving fields between sensors. After editing, run `validate`, then `resetscripts
 
 ## Daily commands
 
-Linux/Raspberry Pi/macOS commands use `./scripts/dashboard.sh`; Windows uses
-`.\scripts\dashboard.ps1` with the same command word.
+Linux/Raspberry Pi/macOS commands use `./dashboard.sh`; Windows uses
+`.\dashboard.ps1` with the same command word.
 
 | Command | Meaning |
 |---|---|
-| `startservices` | Start only InfluxDB/Grafana, no serial readers |
-| `start` | Start services and all enabled readers |
+| `startservices` | Refresh the dashboards from `readers.yaml`; start only InfluxDB/Grafana, no serial readers |
+| `start` | Refresh the dashboards; start services and all enabled readers |
 | `stop` | Stop everything without deleting volumes or local files |
 | `restartall` | Normal full restart; preserves database/dashboard/local files |
-| `resetscripts` | Rebuild/restart readers only |
+| `resetscripts` | Refresh the dashboards; rebuild/restart readers only |
 | `status` | Show service and reader status |
 | `logs` | Follow reader logs |
 | `alllogs` | Follow reader, InfluxDB, and Grafana logs |
@@ -181,29 +215,52 @@ a normal restart command.
 
 ```text
 lab-dashboard/
-├── README.md
-├── compose.yaml
-├── .env                         generated, private, ignored
-├── config/                      live reader YAML and clean templates
-├── data/                        local CSV and ROOT acquisition files
-├── docs/
-│   ├── IMPLEMENTATION_GUIDE.md  authoritative documentation
-│   └── VALIDATION.md            verification record
-├── grafana/
-│   ├── provisioning/            datasource and dashboard-provider YAML
-│   └── dashboards/              dashboard JSON: overview + one graph per sensor
-├── logs/                        host manager runtime logs
-├── reader/                      manager, reader, Dockerfile, dependencies
-├── scripts/                     operational/package/storage scripts
-│   └── tools/                   optional empty-project scaffold helpers
-└── tests/                       unit and lifecycle safety tests
+├── dashboard.sh             RUN    launcher for Linux / Raspberry Pi / macOS
+├── dashboard.ps1            RUN    launcher for Windows
+├── README.md                READ FIRST
+├── .env                     private passwords/token, created by init (back it up)
+│
+├── config/                  EDIT   the only place you change anything
+│   └── readers.yaml
+│
+├── examples/                COPY FROM   never loaded by the system
+│   ├── README.md                 what each example shows
+│   ├── readers.starter.yaml      default setup; freshinstall resets config/ to it
+│   ├── current-sensor-tab-11-values.yaml
+│   ├── scale.yaml
+│   ├── two-devices-two-dashboards.yaml
+│   └── env.example               what .env contains
+│
+├── data/                    OUTPUT your CSV and ROOT files
+│   ├── csv/
+│   └── root/
+│
+├── docs/                    READ   this guide + validation record
+│
+└── app/                     DON'T TOUCH   code and files the system creates
+    ├── compose.yaml              InfluxDB + Grafana services
+    ├── reader/                   serial_reader.py, reader_manager.py, Dockerfile, requirements
+    │   └── bin/                  optional packaged macOS/Windows programs
+    ├── grafana/
+    │   ├── provisioning/         datasource + dashboard-folder registration
+    │   └── dashboards/           dashboards generated from config/readers.yaml
+    ├── runtime/                  created by the launcher: venv, logs, PID/stop files,
+    │                             generated.linux.yaml (reader containers)
+    ├── tools/                    packaging and external-drive scripts
+    └── tests/                    automated checks
 ```
 
-The Grafana YAML/JSON folders are intentionally separate: datasource YAML
-defines how Grafana authenticates to InfluxDB, provider YAML tells Grafana where
-dashboard files live, and dashboard JSON defines the visible dashboard itself.
-Section 11 of the implementation guide explains the complete import sequence
-line by line.
+The rules:
+
+- **Run** `./dashboard.sh` (or `.\dashboard.ps1` on Windows) from the top folder.
+- **Edit** only `config/readers.yaml`.
+- **Copy from** `examples/` when setting up a new device.
+- **Results** go to `data/`.
+- **Everything in `app/`** is code or is managed by the launcher.
+
+Moving an older installation (with `scripts/`, `reader/`, `grafana/` at the top)
+to this layout is described in the implementation guide, section “Moving an
+existing installation to the new layout”.
 
 ## Before unattended acquisition
 

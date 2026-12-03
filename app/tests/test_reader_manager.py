@@ -1,0 +1,309 @@
+from __future__ import annotations
+
+import importlib.util
+import sys
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+import yaml
+
+
+# Tests live in app/tests/: ROOT is the project folder, APP its app/ folder.
+ROOT = Path(__file__).resolve().parents[2]
+APP = ROOT / "app"
+SPEC = importlib.util.spec_from_file_location(
+    "reader_manager", APP / "reader" / "reader_manager.py"
+)
+assert SPEC and SPEC.loader
+manager = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = manager
+SPEC.loader.exec_module(manager)
+
+
+def reader(port: str, fields: list[dict[str, str]] | None = None) -> dict:
+    fields = fields or [{"name": "value"}]
+    return {
+        "enabled": True,
+        "port": port,
+        "sample_line": ",".join("1" for _ in fields),
+        "sensors": {"Sensor": {"enabled": True, "fields": fields}},
+    }
+
+
+class ReaderManagerTests(unittest.TestCase):
+    def test_three_enabled_readers_generate_three_services(self) -> None:
+        config = {
+            "defaults": {
+                "baudrate": 115200,
+                "outputs": ["csv", "root"],
+                "csv_rotate_hours": 12,
+                "root_rotate_hours": 48,
+            },
+            "readers": {
+                "rtd": reader("/dev/ttyACM0"),
+                "scale": {**reader("/dev/ttyACM1"), "outputs": ["csv"]},
+                "opc4": {**reader("/dev/ttyACM2"), "outputs": ["root"]},
+            },
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "readers.yaml"
+            path.write_text(yaml.safe_dump(config), encoding="utf-8")
+            specs = manager.load_specs(path, ROOT)
+        self.assertEqual(len(specs), 3)
+        overlay = yaml.safe_load(manager.compose_overlay(specs))
+        self.assertEqual(
+            set(overlay["services"]),
+            {"serial-reader-rtd", "serial-reader-scale", "serial-reader-opc4"},
+        )
+        command = overlay["services"]["serial-reader-rtd"]["command"]
+        self.assertIn("csv,root", command)
+        self.assertIn("csv", overlay["services"]["serial-reader-scale"]["command"])
+        self.assertIn("root", overlay["services"]["serial-reader-opc4"]["command"])
+        self.assertNotIn("--bucket", command)
+        self.assertIn("--csv-rotate-hours", command)
+        self.assertIn("--root-rotate-hours", command)
+        self.assertIn("12.0", command)
+        self.assertIn("48.0", command)
+        self.assertIn("--reader", command)
+        self.assertIn("/app/readers.yaml", command)
+
+    def test_output_specific_rotation_defaults_do_not_require_both_outputs(self) -> None:
+        config = {
+            "readers": {
+                "csv_only": {**reader("/dev/ttyACM0"), "outputs": ["csv"]},
+                "root_only": {**reader("/dev/ttyACM1"), "outputs": ["root"]},
+                "both": {**reader("/dev/ttyACM2"), "outputs": ["csv", "root"]},
+            }
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "readers.yaml"
+            path.write_text(yaml.safe_dump(config), encoding="utf-8")
+            specs = manager.load_specs(path, ROOT)
+        outputs_by_name = {spec.name: spec.outputs for spec in specs}
+        self.assertEqual(outputs_by_name["csv_only"], ("csv",))
+        self.assertEqual(outputs_by_name["root_only"], ("root",))
+        self.assertEqual(outputs_by_name["both"], ("csv", "root"))
+        self.assertTrue(all(spec.csv_rotate_hours == 24 for spec in specs))
+        self.assertTrue(all(spec.root_rotate_hours == 24 for spec in specs))
+
+    def test_legacy_shared_rotation_remains_a_fallback(self) -> None:
+        config = {"defaults": {"rotate_hours": 6}, "readers": {"one": reader("COM5")}}
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "readers.yaml"
+            path.write_text(yaml.safe_dump(config), encoding="utf-8")
+            spec = manager.load_specs(path, ROOT)[0]
+        self.assertEqual(spec.csv_rotate_hours, 6)
+        self.assertEqual(spec.root_rotate_hours, 6)
+
+    def test_duplicate_port_is_rejected(self) -> None:
+        config = {"readers": {"one": reader("COM5"), "two": reader("COM5")}}
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "readers.yaml"
+            path.write_text(yaml.safe_dump(config), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "assigned to more than one"):
+                manager.load_specs(path, ROOT)
+
+    def test_windows_com_port_check_uses_pyserial_port_list(self) -> None:
+        specs = manager.load_specs(ROOT / "config" / "readers.yaml", ROOT)
+        windows_spec = replace(specs[0], port="COM5")
+        with patch.object(manager.platform, "system", return_value="Windows"), patch.object(
+            manager, "available_windows_serial_ports", return_value={"COM5"}
+        ):
+            manager.validate_specs([windows_spec], check_ports=True)
+
+    def test_invalid_sample_line_is_rejected_before_start(self) -> None:
+        config = {
+            "readers": {
+                "bad": {
+                    **reader("COM5", [{"name": "a"}, {"name": "b"}]),
+                    "sample_line": "1",
+                }
+            }
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "readers.yaml"
+            path.write_text(yaml.safe_dump(config), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "sample_line has 1 values"):
+                manager.load_specs(path, ROOT)
+
+    def test_skipped_and_disabled_columns_count_in_sample_line(self) -> None:
+        layout = {
+            "enabled": True,
+            "port": "COM7",
+            "sample_line": "1,2,3,4",
+            "sensors": {
+                "Main": {
+                    "enabled": True,
+                    "fields": [{"name": "a"}, {"name": "b", "skip": True}, {"name": "c", "plot": False}],
+                },
+                "Off": {"enabled": False, "fields": [{"name": "d"}]},
+            },
+        }
+        manager.validate_sensor_config(layout, "ok")
+        with self.assertRaisesRegex(ValueError, r"expected 4 = 2 saved \+ 2 skipped"):
+            manager.validate_sensor_config({**layout, "sample_line": "1,2"}, "short")
+        layout["sensors"]["Main"]["fields"][1]["skip"] = "yes"
+        with self.assertRaisesRegex(ValueError, "skip must be true or false"):
+            manager.validate_sensor_config(layout, "bad")
+
+    def test_tab_delimiter_sample_line(self) -> None:
+        layout = {
+            **reader("COM8", [{"name": "a"}, {"name": "b"}]),
+            "delimiter": "tab",
+            "sample_line": "1\t2",
+        }
+        manager.validate_sensor_config(layout, "tab")
+        with self.assertRaisesRegex(ValueError, "not supported"):
+            manager.validate_sensor_config({**layout, "delimiter": "colon"}, "bad")
+
+    def test_dashboard_has_one_graph_and_latest_panel_per_title(self) -> None:
+        config = {
+            "readers": {
+                "currents": {
+                    "enabled": True,
+                    "port": "/dev/ttyACM0",
+                    "setup": "current_setup",
+                    "sensors": {
+                        "L2": {"enabled": True, "title": "Line 2",
+                               "fields": [{"name": "L2 U1", "unit": "A"}, {"name": "L2 U2", "unit": "A"}]},
+                        "L2T": {"enabled": True, "title": "Line 2",
+                                "fields": [{"name": "L2 Total", "unit": "A"}]},
+                        "Temp": {"enabled": True,
+                                 "fields": [{"name": "T \"rack\"", "unit": "C"},
+                                            {"name": "hidden", "unit": "C", "plot": False},
+                                            {"name": "spare", "skip": True}]},
+                        "Off": {"enabled": False, "fields": [{"name": "x"}]},
+                    },
+                }
+            }
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "readers.yaml"
+            path.write_text(yaml.safe_dump(config), encoding="utf-8")
+            boards = manager.build_dashboards(path)
+            self.assertEqual(list(boards), ["serial-sensor-overview"])
+            board = boards["serial-sensor-overview"]
+            panels = board["panels"]
+            self.assertEqual(
+                [(p["type"], p["title"]) for p in panels],
+                [("row", "currents (/dev/ttyACM0)"),
+                 ("timeseries", "Line 2"), ("stat", "Line 2 - latest"),
+                 ("timeseries", "Temp"), ("stat", "Temp - latest"),
+                 ("row", "All stored channels of these readers (includes old or renamed ones)")],
+            )
+            for graph, latest in ((panels[1], panels[2]), (panels[3], panels[4])):
+                self.assertEqual(graph["gridPos"]["y"], latest["gridPos"]["y"])
+                self.assertEqual(graph["gridPos"]["w"] + latest["gridPos"]["w"], 24)
+                self.assertEqual(
+                    graph["fieldConfig"]["defaults"]["displayName"],
+                    "${__field.labels.sensor}/${__field.labels.channel}",
+                )
+            self.assertEqual(panels[1]["fieldConfig"]["defaults"]["unit"], "amp")
+            line2 = panels[1]["targets"][0]["query"]
+            self.assertIn('r.setup == "current_setup"', line2)
+            self.assertIn('(r.sensor == "L2T" and contains(value: r.channel, set: ["L2 Total"]))', line2)
+            self.assertIn("|> last()", panels[2]["targets"][0]["query"])
+            temp_query = panels[3]["targets"][0]["query"]
+            self.assertIn('set: ["T \\"rack\\""]', temp_query)
+            self.assertNotIn("hidden", temp_query)
+            self.assertNotIn("spare", temp_query)
+            self.assertEqual(board["uid"], "serial-sensor-overview")
+
+            out = Path(temp) / "dashboards"
+            self.assertEqual(len(manager.write_dashboards(path, out)["updated"]), 1)
+            self.assertEqual(manager.write_dashboards(path, out)["updated"], [])
+
+    def test_readers_are_grouped_into_named_dashboards(self) -> None:
+        def entry(port: str, setup: str, **extra: object) -> dict:
+            return {**reader(port, [{"name": "v", "unit": "g"}]), "setup": setup, **extra}
+
+        config = {
+            "readers": {
+                "current": entry("/dev/ttyACM0", "current_setup", dashboard="Current monitoring"),
+                "power": entry("/dev/ttyACM1", "power_setup", dashboard="Current monitoring"),
+                "scale": entry("/dev/ttyACM2", "scale_setup", dashboard="Scale"),
+                "other": entry("/dev/ttyACM3", "other_setup"),
+            }
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "readers.yaml"
+            path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+            manager.load_specs(path, ROOT)
+            boards = manager.build_dashboards(path)
+            self.assertEqual(list(boards), ["current-monitoring", "scale", "serial-sensor-overview"])
+            current = boards["current-monitoring"]
+            self.assertEqual(current["title"], "Current monitoring")
+            self.assertEqual(
+                [p["title"] for p in current["panels"] if p["type"] == "row"][:2],
+                ["current (/dev/ttyACM0)", "power (/dev/ttyACM1)"],
+            )
+            all_query = current["panels"][-1]["panels"][0]["targets"][0]["query"]
+            self.assertIn('r.setup == "current_setup" or r.setup == "power_setup"', all_query)
+            self.assertNotIn("scale_setup", all_query)
+
+            out = Path(temp) / "dashboards"
+            out.mkdir()
+            own = out / "my-own.json"
+            own.write_text('{"uid": "mine", "title": "Mine"}', encoding="utf-8")
+            old_starter = out / "serial-overview.json"
+            old_starter.write_text('{"uid": "serial-sensor-overview"}', encoding="utf-8")
+            result = manager.write_dashboards(path, out)
+            self.assertEqual(
+                sorted(f.name for f in out.glob("*.json")),
+                ["my-own.json", "serial-dashboard-current-monitoring.json",
+                 "serial-dashboard-scale.json", "serial-overview.json"],
+            )
+            self.assertEqual(len(result["updated"]), 3)
+
+            # Move every reader off the default dashboard and drop "Scale".
+            config["readers"]["scale"]["dashboard"] = "Current monitoring"
+            config["readers"]["other"]["dashboard"] = "Current monitoring"
+            path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+            result = manager.write_dashboards(path, out)
+            self.assertEqual(
+                sorted(result["removed"]), ["serial-dashboard-scale.json", "serial-overview.json"]
+            )
+            self.assertEqual(
+                sorted(f.name for f in out.glob("*.json")),
+                ["my-own.json", "serial-dashboard-current-monitoring.json"],
+            )
+
+    def test_dashboard_names_are_validated(self) -> None:
+        def write(config: dict, temp: str) -> Path:
+            path = Path(temp) / "readers.yaml"
+            path.write_text(yaml.safe_dump(config), encoding="utf-8")
+            return path
+
+        with tempfile.TemporaryDirectory() as temp:
+            similar = {"readers": {
+                "a": {**reader("COM1"), "dashboard": "Scale"},
+                "b": {**reader("COM2"), "output_basename": "b", "dashboard": "scale"},
+            }}
+            with self.assertRaisesRegex(ValueError, "too similar"):
+                manager.load_specs(write(similar, temp), ROOT)
+            empty = {"readers": {"a": {**reader("COM1"), "dashboard": "  "}}}
+            with self.assertRaisesRegex(ValueError, "dashboard must be non-empty text"):
+                manager.load_specs(write(empty, temp), ROOT)
+            symbols = {"readers": {"a": {**reader("COM1"), "dashboard": "!!!"}}}
+            with self.assertRaisesRegex(ValueError, "must contain letters or numbers"):
+                manager.load_specs(write(symbols, temp), ROOT)
+
+    def test_every_example_is_a_valid_readers_yaml(self) -> None:
+        examples = sorted((ROOT / "examples").glob("*.yaml"))
+        self.assertIn("readers.starter.yaml", [path.name for path in examples])
+        for path in examples:
+            with self.subTest(example=path.name):
+                specs = manager.load_specs(path, ROOT)
+                self.assertTrue(specs)
+                self.assertTrue(manager.build_dashboards(path))
+
+    def test_sensor_title_must_be_text(self) -> None:
+        layout = {**reader("COM9"), "sensors": {"S": {"enabled": True, "title": "", "fields": [{"name": "a"}]}}}
+        with self.assertRaisesRegex(ValueError, "title must be non-empty text"):
+            manager.validate_sensor_config(layout, "bad")
+
+if __name__ == "__main__":
+    unittest.main()

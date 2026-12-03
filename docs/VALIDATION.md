@@ -4,9 +4,9 @@ Validation date: 2026-07-16 (America/Denver)
 
 ## 2026-12-02 update: `delimiter`, `plot: false`, `skip: true`
 
-Tested on a copy of the project with all packages from `reader/requirements.txt`:
+Tested on a copy of the project with all packages from `app/reader/requirements.txt`:
 
-- 26 Python unit tests pass (18 existing plus 8 new): tab/auto/space separators,
+- 31 Python unit tests pass (18 existing plus 13 new, including the dashboard and example tests below): tab/auto/space separators,
   rejected separator names, skipped and disabled-sensor columns counted but not
   saved, skipped columns not parsed, `plot: false` channels not sent to InfluxDB,
   self-test CSV/ROOT containing only saved columns, and non-boolean `skip`.
@@ -21,16 +21,46 @@ Behaviour change: a sensor with `enabled: false` now still occupies its columns
 in the line (they are skipped). Previously its columns were removed from the
 expected count.
 
-Grafana dashboard `grafana/dashboards/serial-by-sensor.json` (“Serial Sensors by
-Group”, UID `serial-sensor-groups`) was generated from `serial-overview.json`.
-Checked here: valid JSON, unique UID, every datasource reference is
-`influxdb-main`, panel repeat variable exists, and the original dashboard is
-unchanged. Not yet checked in a running Grafana.
+Grafana dashboard generation (`reader_manager.py --write-dashboards`, called by
+`start`, `startservices`, and `resetscripts`): four new manager tests check one
+graph plus one latest-values panel per sensor or shared `title`, side by side;
+`sensor/channel` names; units; `plot: false`, `skip: true`, and disabled sensors
+left out; Flux string escaping; rewriting only on change; title validation;
+readers grouped into dashboards by `dashboard:` name (default Serial Sensor
+Overview); removal of generated files no reader uses while hand-made JSON files
+stay; and rejection of empty or too-similar dashboard names.
+The Bash launcher was run with stand-in `docker`, `curl`, and `uname` commands on
+both the Linux and the macOS path: dashboards are written, left unchanged on a
+second run, a reader moved to its own `dashboard:` gets a new file, an unused
+dashboard file is removed, and an invalid `readers.yaml` only warns while
+services still start.
+Not yet checked in a running Grafana; `dashboard.ps1` received static review only.
 
 Not tested in this environment: Docker image rebuild and reader containers on a
 Raspberry Pi, Grafana display, PowerShell launcher, and packaged reader binaries.
-`tests/test_freshinstall.sh` and `tests/test_wipedatabase.sh` fail both before and
-after this change because the repository has no `data/csv` directory.
+
+Project layout reorganization (launchers at the top; `config/` holds only
+`readers.yaml`; `examples/`; `data/`; everything else under `app/`, with
+generated files in `app/runtime/`; `.gitignore` added; scaffold helpers removed):
+
+- All 31 Python unit tests and all 4 shell tests pass. The two shell tests that
+  failed before (`test_freshinstall.sh`, `test_wipedatabase.sh`) now pass because
+  `data/csv` and `data/root` exist in the repository (`.gitkeep`).
+- A new unit test loads every `examples/*.yaml` and builds its dashboards; every
+  example also passes `selftest`.
+- The Bash launcher was run with stand-in `docker`, `curl`, and `uname` commands:
+  `validate`, `selftest`, `start`, `resetscripts` (Linux path) and `validate`,
+  `startservices` (macOS path). The generated reader overlay is written to
+  `app/runtime/generated.linux.yaml` with `../data` and `../config/readers.yaml`
+  volumes, which Docker Compose resolves relative to `app/` (the folder of the
+  first `-f` file). The launcher stops before starting readers if Compose ever
+  resolves the data folder inside `app/`. Nothing is created at the old paths.
+- `freshinstall` empties `app/runtime/` and removes old-layout leftovers.
+- Fixed while testing: the reader manager's `selftest` and host `--run` passed
+  `config/readers.yaml` to each reader even when the manager was given another
+  `--config` file; they now pass the file the manager was given.
+- Not run here: real `docker compose` (path resolution checked against the
+  Docker documentation), `dashboard.ps1`, and the packaging scripts.
 
 ## Passed in this delivery environment
 
@@ -61,7 +91,7 @@ after this change because the repository has no `data/csv` directory.
 
 ## Dependency-backed reader tests passed
 
-Twelve reader tests ran in a temporary Python environment with all packages from `reader/requirements.txt`. They cover:
+Twelve reader tests ran in a temporary Python environment with all packages from `app/reader/requirements.txt`. They cover:
 
 - current eight-value RTD parsing;
 - scientific notation;
@@ -88,31 +118,30 @@ Twelve reader tests ran in a temporary Python environment with all packages from
 ```bash
 env PYTHONPYCACHEPREFIX=/tmp/lab-dashboard-pycache \
   python3 -m py_compile \
-  reader/serial_reader.py reader/reader_manager.py \
-  tests/test_reader.py tests/test_reader_manager.py
+  app/reader/serial_reader.py app/reader/reader_manager.py \
+  app/tests/test_reader.py app/tests/test_reader_manager.py
 
-bash -n scripts/dashboard.sh scripts/package_reader_mac.sh \
-  scripts/use_external_data.sh scripts/remove_external_data.sh \
-  scripts/tools/scaffold_empty_project.sh tests/test_wipedatabase.sh tests/test_freshinstall.sh \
-  tests/test_external_data_setup.sh tests/test_external_data_removal.sh
+bash -n dashboard.sh app/tools/package_reader_mac.sh \
+  app/tools/use_external_data.sh app/tools/remove_external_data.sh \
+  app/tests/test_wipedatabase.sh app/tests/test_freshinstall.sh \
+  app/tests/test_external_data_setup.sh app/tests/test_external_data_removal.sh
 
-python3 -m json.tool grafana/dashboards/serial-overview.json
-python3 -m json.tool grafana/dashboards/serial-by-sensor.json
+python3 -m json.tool app/grafana/dashboards/serial-overview.json
 
 # YAML/JSON parsing and the Grafana cross-file assertions were run with
 # the dependency-backed validation interpreter described below.
 
 # Manager tests have no optional ROOT dependency.
-python3 -m unittest tests.test_reader_manager -v
+python3 -m unittest discover -s app/tests -t app/tests -p test_reader_manager.py -v
 
 # Reader tests require the project's pinned dependencies, including uproot.
 python3 -m venv /tmp/lab-dashboard-test-venv
-/tmp/lab-dashboard-test-venv/bin/python -m pip install -r reader/requirements.txt
-/tmp/lab-dashboard-test-venv/bin/python -m unittest tests.test_reader_manager tests.test_reader -v
-./tests/test_wipedatabase.sh
-./tests/test_freshinstall.sh
-./tests/test_external_data_setup.sh
-./tests/test_external_data_removal.sh
+/tmp/lab-dashboard-test-venv/bin/python -m pip install -r app/reader/requirements.txt
+/tmp/lab-dashboard-test-venv/bin/python -m unittest discover -s app/tests -t app/tests -v
+./app/tests/test_wipedatabase.sh
+./app/tests/test_freshinstall.sh
+./app/tests/test_external_data_setup.sh
+./app/tests/test_external_data_removal.sh
 ```
 
 ## Required target-machine acceptance commands
@@ -120,21 +149,21 @@ python3 -m venv /tmp/lab-dashboard-test-venv
 Linux/Raspberry Pi/macOS:
 
 ```bash
-./scripts/dashboard.sh validate
-./scripts/dashboard.sh selftest
-./scripts/dashboard.sh startservices
-./scripts/dashboard.sh status
-./scripts/dashboard.sh alllogs
+./dashboard.sh validate
+./dashboard.sh selftest
+./dashboard.sh startservices
+./dashboard.sh status
+./dashboard.sh alllogs
 ```
 
 Windows:
 
 ```powershell
-.\scripts\dashboard.ps1 validate
-.\scripts\dashboard.ps1 selftest
-.\scripts\dashboard.ps1 startservices
-.\scripts\dashboard.ps1 status
-.\scripts\dashboard.ps1 alllogs
+.\dashboard.ps1 validate
+.\dashboard.ps1 selftest
+.\dashboard.ps1 startservices
+.\dashboard.ps1 status
+.\dashboard.ps1 alllogs
 ```
 
 After hardware is connected, run `start`, follow `logs`, and verify one matching sample in local files, InfluxDB Data Explorer, and the Grafana starter dashboard.
