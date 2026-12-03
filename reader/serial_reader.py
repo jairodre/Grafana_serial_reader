@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read flat CSV sensor lines and write CSV, ROOT, and InfluxDB in parallel."""
+"""Read flat numeric sensor lines and write CSV, ROOT, and InfluxDB in parallel."""
 
 from __future__ import annotations
 
@@ -33,6 +33,8 @@ class Channel:
     name: str
     unit: str
     dtype: str
+    column: int = -1
+    plot: bool = True
 
     @property
     def display_name(self) -> str:
@@ -75,7 +77,22 @@ def load_selected_config(config_path: Path, reader_name: str | None = None) -> d
     return config
 
 
-def load_channels(config_path: Path, reader_name: str | None = None) -> list[Channel]:
+def field_flag(field: dict[str, Any], key: str, default: bool, label: str) -> bool:
+    value = field.get(key, default)
+    if not isinstance(value, bool):
+        raise ValueError(f"{label} '{key}' must be true or false")
+    return value
+
+
+def load_layout(
+    config_path: Path, reader_name: str | None = None
+) -> tuple[list[Channel], int]:
+    """Return the saved channels and the number of values in each line.
+
+    Every field of every sensor is one column, in YAML order. Columns of a
+    disabled sensor and fields with ``skip: true`` are counted but not saved.
+    Fields with ``plot: false`` are saved to CSV/ROOT but not sent to InfluxDB.
+    """
     config = load_selected_config(config_path, reader_name)
 
     if not isinstance(config.get("sensors"), dict):
@@ -83,10 +100,12 @@ def load_channels(config_path: Path, reader_name: str | None = None) -> list[Cha
 
     channels: list[Channel] = []
     used_root_names: set[str] = {"timestamp_ns"}
+    column = 0
 
     for sensor_name, sensor_config in config["sensors"].items():
-        if not isinstance(sensor_config, dict) or not sensor_config.get("enabled", False):
+        if not isinstance(sensor_config, dict):
             continue
+        sensor_enabled = bool(sensor_config.get("enabled", False))
 
         fields = sensor_config.get("fields", [])
         if not isinstance(fields, list):
@@ -102,11 +121,21 @@ def load_channels(config_path: Path, reader_name: str | None = None) -> list[Cha
         for index, field in enumerate(fields):
             if not isinstance(field, dict):
                 raise ValueError(f"Sensor '{sensor_name}' field {index} must be a mapping")
+            name = str(field.get("name", f"CH{index}"))
+            label = f"{sensor_name}.{name}"
+            skip = field_flag(field, "skip", False, label)
+            plot = field_flag(field, "plot", True, label)
+            this_column = column
+            column += 1
+            if skip or not sensor_enabled:
+                continue
             channel = Channel(
                 sensor=str(sensor_name),
-                name=str(field.get("name", f"CH{index}")),
+                name=name,
                 unit=str(field.get("unit", "")),
                 dtype=str(field.get("type", "float")).lower(),
+                column=this_column,
+                plot=plot,
             )
             if channel.dtype not in {"float", "int"}:
                 raise ValueError(
@@ -120,7 +149,50 @@ def load_channels(config_path: Path, reader_name: str | None = None) -> list[Cha
 
     if not channels:
         raise ValueError("No enabled sensor channels were found")
-    return channels
+    return channels, column
+
+
+def load_channels(config_path: Path, reader_name: str | None = None) -> list[Channel]:
+    """Return only the saved channels; see load_layout for the full line width."""
+    return load_layout(config_path, reader_name)[0]
+
+
+DELIMITER_NAMES = {
+    "comma": ",",
+    "tab": "\t",
+    "semicolon": ";",
+    "space": " ",
+    "whitespace": " ",
+    "auto": "auto",
+}
+
+
+def resolve_delimiter(value: object) -> str:
+    """Return ',', tab, ';', ' ' (any whitespace), 'auto', or one symbol."""
+    text = "," if value is None else str(value)
+    if text in {"\t", " "}:
+        return text
+    if text == "\\t":
+        return "\t"
+    key = text.strip().lower()
+    if key in DELIMITER_NAMES:
+        return DELIMITER_NAMES[key]
+    if len(key) == 1 and not key.isalnum() and key not in ".+-":
+        return key
+    raise ValueError(
+        f"delimiter {text!r} is not supported; use comma, tab, semicolon, "
+        "space, auto, or one symbol such as |"
+    )
+
+
+def split_fields(line: str, delimiter: str) -> list[str]:
+    """Split one data line; 'auto' picks tab, comma, semicolon, then spaces."""
+    line = line.strip()
+    if delimiter == "auto":
+        delimiter = next((d for d in ("\t", ",", ";") if d in line), " ")
+    if delimiter == " ":
+        return line.split()
+    return [part.strip() for part in line.split(delimiter)]
 
 
 def parse_csv_line(
@@ -128,15 +200,26 @@ def parse_csv_line(
     channels: Sequence[Channel],
     delimiter: str = ",",
     allow_leading_column: bool = False,
+    columns: int | None = None,
 ) -> list[int | float]:
-    parts = [part.strip() for part in line.split(delimiter)]
-    if allow_leading_column and len(parts) == len(channels) + 1:
+    """Return the saved values of one line.
+
+    ``columns`` is the total number of values per line, including skipped ones
+    (from load_layout). When omitted, every value in the line is a channel.
+    """
+    parts = split_fields(line, delimiter)
+    expected = len(channels) if columns is None else columns
+    if allow_leading_column and len(parts) == expected + 1:
         parts = parts[1:]
-    if len(parts) != len(channels):
-        raise ValueError(f"expected {len(channels)} values, received {len(parts)}")
+    if len(parts) != expected:
+        skipped = expected - len(channels)
+        detail = f" ({len(channels)} saved + {skipped} skipped)" if skipped else ""
+        raise ValueError(f"expected {expected} values{detail}, received {len(parts)}")
 
     values: list[int | float] = []
-    for text, channel in zip(parts, channels):
+    for position, channel in enumerate(channels):
+        index = channel.column if columns is not None and channel.column >= 0 else position
+        text = parts[index]
         number = float(text)
         if not math.isfinite(number):
             raise ValueError(f"{channel.display_name} is not finite: {text!r}")
@@ -149,15 +232,28 @@ def parse_csv_line(
     return values
 
 
+def effective_delimiter(args: argparse.Namespace) -> str:
+    """Command line wins; otherwise use the reader's 'delimiter' in readers.yaml."""
+    if args.delimiter is not None:
+        return resolve_delimiter(args.delimiter)
+    config = load_selected_config(Path(args.config).resolve(), args.reader)
+    return resolve_delimiter(config.get("delimiter", ","))
+
+
 def configured_sample_line(
-    config_path: Path, channels: Sequence[Channel], reader_name: str | None = None
+    config_path: Path,
+    channels: Sequence[Channel],
+    reader_name: str | None = None,
+    columns: int | None = None,
+    delimiter: str = ",",
 ) -> str:
     config = load_selected_config(config_path, reader_name)
     sample = config.get("sample_line")
     if sample is None:
-        return ",".join("0" for _ in channels)
+        joiner = "," if delimiter == "auto" else delimiter
+        return joiner.join("0" for _ in range(len(channels) if columns is None else columns))
     if not isinstance(sample, str):
-        raise ValueError("sample_line must be a quoted comma-separated string")
+        raise ValueError("sample_line must be a quoted string")
     return sample
 
 
@@ -237,6 +333,8 @@ class RootSink:
                         "unit": channel.unit,
                         "type": channel.dtype,
                         "branch": channel.root_name,
+                        "column": channel.column,
+                        "plot": channel.plot,
                     }
                     for channel in self.channels
                 ],
@@ -308,6 +406,8 @@ class InfluxSink:
         self._thread.start()
 
     def write(self, timestamp: datetime, values: Sequence[int | float]) -> None:
+        if not any(channel.plot for channel in self.channels):
+            return
         try:
             self._queue.put_nowait((timestamp, tuple(values)))
         except queue.Full:
@@ -324,6 +424,8 @@ class InfluxSink:
     def _write_now(self, timestamp: datetime, values: Sequence[int | float]) -> None:
         points = []
         for channel, value in zip(self.channels, values):
+            if not channel.plot:
+                continue
             points.append(
                 self._Point(self.measurement)
                 .tag("setup", self.setup)
@@ -333,7 +435,8 @@ class InfluxSink:
                 .field("value", float(value))
                 .time(timestamp)
             )
-        self._write_api.write(bucket=self.bucket, org=self.org, record=points)
+        if points:
+            self._write_api.write(bucket=self.bucket, org=self.org, record=points)
 
     def _worker(self) -> None:
         while not self._stop.is_set():
@@ -414,9 +517,10 @@ def resolve_rotation_hours(args: argparse.Namespace) -> tuple[float, float]:
 def run_reader(args: argparse.Namespace) -> int:
     import serial
 
-    channels = load_channels(Path(args.config).resolve(), args.reader)
+    channels, columns = load_layout(Path(args.config).resolve(), args.reader)
     outputs = parse_outputs(args.outputs)
     basename = validate_basename(args.file)
+    delimiter = effective_delimiter(args)
     csv_rotate_hours, root_rotate_hours = resolve_rotation_hours(args)
     if args.device_reset_seconds < 0:
         raise ValueError("--device-reset-seconds may not be negative")
@@ -458,7 +562,15 @@ def run_reader(args: argparse.Namespace) -> int:
 
     print("Serial sensor reader")
     print(f"  Serial:      {args.serial} @ {args.baudrate}")
-    print(f"  Values/line: {len(channels)}")
+    print(
+        f"  Values/line: {columns} ({len(channels)} saved, "
+        f"{columns - len(channels)} skipped)"
+    )
+    print(
+        f"  To Grafana:  {sum(channel.plot for channel in channels)} of "
+        f"{len(channels)} saved values"
+    )
+    print(f"  Delimiter:   {delimiter!r}")
     print(f"  Saved files: {','.join(sorted(outputs))}")
     if csv_sink:
         print(f"  CSV:         {csv_sink.path}")
@@ -510,8 +622,9 @@ def run_reader(args: argparse.Namespace) -> int:
                             values = parse_csv_line(
                                 line,
                                 channels,
-                                delimiter=args.delimiter,
+                                delimiter=delimiter,
                                 allow_leading_column=args.allow_leading_column,
+                                columns=columns,
                             )
                         except ValueError as error:
                             if looks_like_status_message(line):
@@ -571,10 +684,13 @@ def run_reader(args: argparse.Namespace) -> int:
 
 def self_test(args: argparse.Namespace) -> int:
     config_path = Path(args.config).resolve()
-    channels = load_channels(config_path, args.reader)
+    channels, columns = load_layout(config_path, args.reader)
     outputs = parse_outputs(args.outputs)
-    sample = configured_sample_line(config_path, channels, args.reader)
-    values = parse_csv_line(sample, channels)
+    delimiter = effective_delimiter(args)
+    sample = configured_sample_line(
+        config_path, channels, args.reader, columns=columns, delimiter=delimiter
+    )
+    values = parse_csv_line(sample, channels, delimiter=delimiter, columns=columns)
     target = Path(args.data_dir).resolve() / "self-test"
     session_stamp = utc_stamp()
     csv_sink = (
@@ -607,13 +723,18 @@ def self_test(args: argparse.Namespace) -> int:
             if set(tree.keys()) != {"timestamp_ns", *(c.root_name for c in channels)}:
                 raise RuntimeError("ROOT self-test branches do not match configuration")
         paths.append(f"ROOT: {root_path}")
+    paths.append(
+        f"Layout: {columns} values/line, {len(channels)} saved, "
+        f"{columns - len(channels)} skipped, "
+        f"{sum(channel.plot for channel in channels)} sent to Grafana"
+    )
     print("SELF-TEST PASS\n" + "\n".join(paths))
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Flat CSV serial logger with CSV, ROOT, and InfluxDB outputs"
+        description="Flat numeric-line serial logger with CSV, ROOT, and InfluxDB outputs"
     )
     parser.add_argument("--serial", help="COM5, /dev/ttyACM0, /dev/ttyUSB0, etc.")
     parser.add_argument("--baudrate", type=int, default=115200)
@@ -632,7 +753,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="csv,root",
         help="Saved-file outputs: csv, root, or csv,root (InfluxDB is always enabled)",
     )
-    parser.add_argument("--delimiter", default=",")
+    parser.add_argument(
+        "--delimiter",
+        default=None,
+        help="comma, tab, semicolon, space, auto, or one symbol "
+        "(default: the reader's delimiter in readers.yaml, else comma)",
+    )
     parser.add_argument("--allow-leading-column", action="store_true")
     parser.add_argument("--root-batch-size", type=int, default=64)
     parser.add_argument(

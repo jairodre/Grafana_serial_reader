@@ -27,7 +27,7 @@ a short entry point and quick command reference.
 The project solves one specific acquisition problem:
 
 ```text
-One or more serial devices emit numeric, comma-separated lines.
+One or more serial devices emit numeric lines (comma, tab, semicolon, or space separated).
 The project names those columns, saves local files, sends measurements to InfluxDB,
 and presents them in Grafana.
 ```
@@ -302,7 +302,7 @@ A container is an isolated running application with its dependencies. It is not 
 
 `lab-reader-rtd` means **the reader entry named `rtd`**. It does not mean one container per temperature value or one container per YAML field. One enabled physical serial port creates one reader container. If you enable `scale` on another port, Linux creates `lab-reader-scale`; if you enable `opc4`, it creates `lab-reader-opc4`.
 
-Multiple logical sensors may still share one reader/container when they arrive in one CSV line from the same serial port.
+Multiple logical sensors may still share one reader/container when they arrive in one line from the same serial port.
 
 ---
 
@@ -313,7 +313,7 @@ There are only two normal configuration files:
 | File | Purpose | Edit it when… |
 |---|---|---|
 | `.env` | InfluxDB/Grafana credentials, default bucket, retention, image versions | Changing database policy or intentionally using custom credentials |
-| `config/readers.yaml` | Ports, baud rates, enabled readers, local file formats, CSV column names, units, optional numeric types | Adding/changing serial devices or their line layout |
+| `config/readers.yaml` | Ports, baud rates, enabled readers, value separator (`delimiter`), local file formats, column names, units, optional numeric types, which columns are plotted (`plot`) or ignored (`skip`) | Adding/changing serial devices or their line layout |
 
 Everything else is code, generated state, a template, or documentation.
 
@@ -360,7 +360,7 @@ lab-dashboard/
 │   └── root/                         local ROOT files
 ├── grafana/
 │   ├── provisioning/                 automatic datasource/dashboard registration
-│   └── dashboards/                   starter dashboard JSON
+│   └── dashboards/                   serial-overview.json + serial-by-sensor.json
 ├── logs/                             host-manager logs on macOS/Windows
 ├── tests/                            automated checks
 └── docs/
@@ -626,6 +626,7 @@ These values apply to every reader unless a reader overrides them. They prevent 
 | Setting | Meaning |
 |---|---|
 | `baudrate` | UART speed; must match the microcontroller firmware |
+| `delimiter` | Separator between values: `comma` (default), `tab`, `semicolon`, `space`, `auto`, or one symbol such as `\|` |
 | `outputs` | Local formats: `[csv]`, `[root]`, or `[csv, root]` |
 | `measurement` | InfluxDB measurement name used for all points from this reader unless overridden |
 | `root_batch_size` | Number of rows accumulated before writing a ROOT batch; 64 balances small memory use and file efficiency |
@@ -647,17 +648,44 @@ These values apply to every reader unless a reader overrides them. They prevent 
 | `setup` | Stable identifying tag for this setup in InfluxDB/Grafana |
 | `measurement` | Optional per-reader InfluxDB measurement override |
 | `sample_line` | Test-only example used by `selftest`; it is never read from the live serial port |
+| `delimiter` | Separator between values: `comma` (default), `tab`, `semicolon`, `space`, `auto`, or one symbol such as `\|`; may also be set under `defaults` |
 
 ### `sensors` and `fields`: naming columns in order
 
-All enabled fields, in YAML order, map to the values in one incoming CSV line.
+Every field of every sensor, in YAML order, maps to one value of the incoming line.
 
 ```text
 incoming: 8281,0.2527,109.2492,...
 field:    raw, ratio, R_rtd_ohm,...
 ```
 
-The parser requires exactly the same number of numeric values as enabled fields. It does not infer missing columns.
+The parser requires exactly one value per field. It does not infer missing columns.
+
+Fields can be kept out of Grafana or ignored without changing the column count:
+
+| Field or sensor setting | Column in the line | CSV/ROOT | InfluxDB/Grafana |
+|---|---|---|---|
+| default | required | saved | sent |
+| `plot: false` | required | saved | not sent |
+| `skip: true` | required, not checked | not saved | not sent |
+| sensor `enabled: false` | required for each of its fields, not checked | not saved | not sent |
+
+```yaml
+fields:
+  - {name: T_cal_C, unit: C}
+  - {name: T_raw_kal_C, unit: C, plot: false}
+  - {name: spare, skip: true}
+```
+
+Use these settings instead of moving fields to another sensor or renaming them:
+the sensor and channel names identify a series in InfluxDB, so moving or renaming
+a field creates a new series and leaves the old one visible in Grafana until it
+leaves the time range or the bucket retention removes it. A field set to
+`plot: false` simply stops receiving new points.
+
+The separator is set with `delimiter` (default `comma`). `auto` picks tab, comma,
+or semicolon from each line, otherwise runs of spaces. Write tabs in `sample_line`
+as `\t` inside double quotes.
 
 One reader can contain several logical sensors. If two enabled sensor blocks have two fields and three fields, the device must send five values in that order:
 
@@ -710,13 +738,15 @@ test the expected column count, numeric conversions, selected output mode, CSV w
 
 ### Configure interactively or edit directly
 
-The interactive command selects reader enabled state, ports, baudrates, outputs, and rotation choices:
+The interactive command selects reader enabled state, ports, baudrates, delimiters, outputs, and rotation choices:
 
 ```bash
 ./scripts/dashboard.sh configure
 ```
 
-Then use an editor when changing sensor names, field order, units, or `sample_line`:
+Then use an editor when changing sensor names, field order, units, `plot`/`skip` settings, or `sample_line`.
+`configure` rewrites `readers.yaml` and drops its comments; `readers.example.yaml`
+keeps the commented reference:
 
 ```bash
 nano config/readers.yaml
@@ -739,7 +769,7 @@ After any edit:
 Its major responsibilities are:
 
 1. Load and merge `defaults` with each enabled reader.
-2. Validate unique ports, unique output basenames, legal output modes, field counts, field names, and `sample_line`.
+2. Validate unique ports, unique output basenames, legal output modes, field counts, field names, `delimiter`, `plot`/`skip` values, and `sample_line`.
 3. On Linux/Raspberry Pi, print a generated Compose service for each enabled reader.
 4. On macOS/Windows, start and supervise one child reader process per enabled reader.
 5. Restart a reader child that exits unexpectedly, unless the manager itself is stopping.
@@ -760,6 +790,10 @@ python serial_reader.py \
   --root-rotate-hours 24
 ```
 
+`delimiter`, `plot`, and `skip` are not passed as arguments: the reader reads
+them from its own entry in `readers.yaml` (selected with `--reader`). A
+`--delimiter` argument, when given by hand, overrides the YAML value.
+
 This keeps the port and baud rate out of the Python source. The launcher/configuration selects them, following the same idea as a shell launcher that invokes multiple scripts with different `--serial` arguments.
 
 ---
@@ -776,19 +810,21 @@ discard startup buffer
 repeat:
     read one newline-delimited byte string
     decode UTF-8 safely
-    split at commas
-    check the value count and optional integer types
+    split at the reader's delimiter (comma by default)
+    check the value count (skipped columns included)
+    keep the saved columns; check numbers and optional integer types
     timestamp the row in UTC
     write CSV if selected
     write ROOT if selected
-    queue the InfluxDB copy
+    queue the InfluxDB copy (only fields without plot: false)
 ```
 
 ### Parsing rules
 
 - Empty lines are ignored.
 - Non-numeric/status text from a microcontroller is printed as `[MESSAGE]` rather than written as measurement data.
-- A wrong number of CSV values is printed as `[IGNORED]`.
+- A wrong number of values is printed as `[IGNORED]`, with the expected count (for example `expected 10 values (9 saved + 1 skipped)`).
+- Columns from `skip: true` fields and disabled sensors must be present but are not checked or saved.
 - `nan`, `inf`, and `-inf` are rejected deliberately.
 - A configured `int` field rejects `12.5`.
 
@@ -852,7 +888,7 @@ Local files are the durable fallback. This version intentionally does not replay
 
 ## 10. How one serial line becomes InfluxDB data
 
-For every valid serial line, the reader creates one InfluxDB point per enabled field. The points share the same host timestamp.
+For every valid serial line, the reader creates one InfluxDB point per saved field, except fields set to `plot: false` (those go only to CSV/ROOT; `skip: true` fields are not saved anywhere). The points share the same host timestamp.
 
 For `T_cal_C`, the logical representation is:
 
@@ -896,10 +932,10 @@ At startup Grafana reads two mounted directories:
 
 ```text
 grafana/provisioning/  → datasource registration
-grafana/dashboards/    → starter dashboard JSON
+grafana/dashboards/    → dashboard JSON (overview + one graph per sensor)
 ```
 
-The datasource file creates an InfluxDB datasource named `InfluxDB` with UID `influxdb-main`. The dashboard provider file registers the JSON dashboard in the **Serial Sensors** folder. Therefore a new deployment has a datasource and starter dashboard without manually clicking through configuration pages.
+The datasource file creates an InfluxDB datasource named `InfluxDB` with UID `influxdb-main`. The dashboard provider file registers both JSON dashboards in the **Serial Sensors** folder. Therefore a new deployment has a datasource and starter dashboards without manually clicking through configuration pages.
 
 ### The complete automatic-dashboard chain
 
@@ -911,6 +947,7 @@ questions:
 | `grafana/provisioning/datasources/influxdb.yaml` | Which database can Grafana query, at what URL, with which organization/bucket/token? |
 | `grafana/provisioning/dashboards/default.yaml` | Where should Grafana look on disk for dashboard definitions, and in which Grafana folder should it place them? |
 | `grafana/dashboards/serial-overview.json` | What dashboard, variables, panels, layout, refresh rate, and Flux query should appear? |
+| `grafana/dashboards/serial-by-sensor.json` | The same query, repeated as one graph per sensor (see “One graph per sensor” below). |
 
 They are connected by `compose.yaml`:
 
@@ -939,10 +976,10 @@ When `lab-grafana` starts, this exact sequence occurs:
 4. `default.yaml` registers a file provider whose path is
    `/var/lib/grafana/dashboards`.
 5. Compose has mounted the repository dashboard folder at exactly that path, so
-   Grafana finds `serial-overview.json`.
-6. Grafana reads the JSON and creates/updates the dashboard whose stable UID is
-   `serial-sensor-overview` in the **Serial Sensors** folder.
-7. The dashboard panel refers to datasource UID `influxdb-main`; that exact UID
+   Grafana finds `serial-overview.json` and `serial-by-sensor.json`.
+6. Grafana reads the JSON and creates/updates the dashboards whose stable UIDs are
+   `serial-sensor-overview` and `serial-sensor-groups` in the **Serial Sensors** folder.
+7. Each dashboard panel refers to datasource UID `influxdb-main`; that exact UID
    matches the datasource created in step 2.
 8. Grafana stores its working database representation in the `grafana-data`
    named volume. The YAML/JSON files remain the portable definition for a new
@@ -1096,7 +1133,7 @@ schema.tagValues(bucket: v.defaultBucket, tag: "sensor")
 many, or all values. The panel substitutes those variables through the regex
 forms `${measurement:regex}`, `${setup:regex}`, and `${sensor:regex}`.
 
-The dashboard is therefore generic: adding an enabled numeric CSV sensor does
+The dashboard is therefore generic: adding a sensor does
 not require a new panel merely to make its data available. The dropdowns and
 query discover the new measurement/tags. You may later add specialized panels
 for clearer units, thresholds, alerts, or layouts.
@@ -1117,7 +1154,7 @@ There are two valid workflows. Choose one deliberately for each change.
 
 The provider polls the dashboard directory every 30 seconds (`updateIntervalSeconds: 30`), so it will also detect a changed file while Grafana is running. Restarting is the clearest way to apply the file deliberately during development.
 
-Important: Grafana cannot automatically write a browser edit back into the JSON provisioning file. If you later change the JSON file, Grafana overwrites the browser-saved version with the file version. Therefore, after a browser edit you want to keep for future deployments, export it back to `serial-overview.json`. This JSON file is the portable/source-controlled dashboard definition; the Grafana volume is the local working copy.
+Important: Grafana cannot automatically write a browser edit back into the JSON provisioning file. If you later change the JSON file, Grafana overwrites the browser-saved version with the file version. Therefore, after a browser edit you want to keep for future deployments, export it back to `serial-overview.json` (or `serial-by-sensor.json` for the group dashboard, keeping its `uid` `serial-sensor-groups`). This JSON file is the portable/source-controlled dashboard definition; the Grafana volume is the local working copy.
 
 ### Dashboard selectors
 
@@ -1136,6 +1173,50 @@ Measurement: arduino_data
 Setup:       rtd_setup
 Sensor:      RTD1
 ```
+
+Fields with `plot: false` or `skip: true` are never written to InfluxDB, so they
+do not appear in these selectors or in the panel.
+
+### One graph per sensor: `serial-by-sensor.json`
+
+A second provisioned dashboard, **Serial Sensors by Group**, repeats its graph
+once for every sensor that has data in the selected time range. Group values in
+`readers.yaml` by sensor (each sensor is a run of consecutive columns) and each
+group gets its own graph, titled with the sensor name, with a legend table of
+channel names and last values. The sensor selector lists only sensors with data
+in the current time range, so renamed or removed sensors disappear once their
+old data leaves the range.
+
+How it differs from `serial-overview.json`:
+
+| Setting | Effect |
+|---|---|
+| panel `repeat: "sensor"`, `maxPerRow: 2` | one graph per selected sensor, two per row |
+| panel `title: "$sensor"` | each graph is titled with its sensor name |
+| `displayName: "${__field.labels.channel}"` | legend shows only the channel name |
+| legend `displayMode: table`, `calcs: [lastNotNull]` | legend table with each channel's latest value |
+| sensor variable `start: v.timeRangeStart`, `refresh: 2` | only sensors with data in the selected time range; reloaded when the range changes |
+| sensor variable `predicate` on `setup` | the sensor list follows the Setup selector |
+
+Example for an 11-value line grouped as 3 + 1 + 3 + 1 + 3 values:
+
+```yaml
+    sensors:
+      L2:  {enabled: true, channels: 3, fields: [{name: L2 U1, unit: A}, {name: L2 U2, unit: A}, {name: L2 U3, unit: A}]}
+      L2T: {enabled: true, channels: 1, fields: [{name: L2 Total, unit: A}]}
+      L3:  {enabled: true, channels: 3, fields: [{name: L3 U1, unit: A}, {name: L3 U2, unit: A}, {name: L3 U3, unit: A}]}
+      L3T: {enabled: true, channels: 1, fields: [{name: L3 Total, unit: A}]}
+      Extra: {enabled: true, channels: 3, fields: [{name: t1, unit: C}, {name: u1, skip: true}, {name: u2, skip: true}]}
+```
+
+Regrouping fields into new sensors creates new series once; the old combined
+series stay visible only while their data is inside the time range.
+
+Long straight lines across hours without data (for example overnight) are drawn
+by Grafana between the last point before the gap and the first point after it.
+To break them, edit the graph and set **Graph styles → Disconnect values →
+Threshold** (for example `10m`). It is not preset in the JSON because a fixed
+threshold can hide every line when zooming out to many days.
 
 ### The correct starter Flux query
 
@@ -1369,7 +1450,7 @@ For another physical port, create/enable another entry such as `scale:` or `opc4
 | Symptom | First place to inspect |
 |---|---|
 | Port cannot open | `config/readers.yaml`, `ls /dev/ttyACM* /dev/ttyUSB*`, user `dialout` group |
-| Reader starts but rejects lines | Reader logs; verify value count/order and numeric values |
+| Reader starts but rejects lines | Reader logs; verify `delimiter`, value count/order (skipped columns count too), and numeric values |
 | CSV works but Grafana has no data | `logs` for `[INFLUX ERROR]` / `[INFLUX QUEUE FULL]`; InfluxDB Data Explorer |
 | Grafana has a short/odd plot | Verify panel Flux query has no diagnostic `limit`; choose a wider time range; compare in Data Explorer |
 | Credentials stop working | Restore matching `.env`; do not create a new token against an old InfluxDB volume |
@@ -1390,7 +1471,7 @@ Useful commands:
 
 ## 18. What the project intentionally does not do yet
 
-- It accepts flat numeric CSV lines only. JSON, binary packets, TCP, MQTT, OPC UA, and other protocols are not abstracted prematurely.
+- It accepts flat numeric lines only (comma, tab, semicolon, space, or one chosen symbol between values). JSON, binary packets, TCP, MQTT, OPC UA, and other protocols are not abstracted prematurely.
 - It does not replay InfluxDB failures from local CSV/ROOT automatically.
 - It uses the host receive time, not a device-provided timestamp.
 - It uses one shared configured InfluxDB bucket. More buckets can be created through InfluxDB if needed, but managed readers use `INFLUX_BUCKET` from `.env` by design.
@@ -1415,7 +1496,8 @@ Use this mapping:
 | Grafana username/password | `.env` before first initialization; change through Grafana or edit `.env` only before a new initialization |
 | InfluxDB username/password/token | `.env` before first initialization; preserve it with the database. `wipedatabase` keeps these values. |
 | Grafana panel styling/query | Grafana browser UI, then **Save dashboard** |
-| Reader parser behavior | `reader/serial_reader.py` only when the flat CSV protocol itself changes |
+| Value separator, hidden or ignored columns | `delimiter`, `plot: false`, `skip: true` in `config/readers.yaml` |
+| Reader parser behavior | `reader/serial_reader.py` only when the flat line protocol itself changes |
 | Multiple physical devices | Add/configure another reader entry in `config/readers.yaml` |
 
 That separation is the central design choice: YAML describes the acquisition layout, `.env` describes protected service configuration, launchers manage lifecycle, and Python stays general.
@@ -1666,14 +1748,14 @@ readers:
           - {name: ratio, unit: ratio}
 ```
 
-YAML indentation defines nesting. Use spaces, not tabs. Here, `defaults` applies to every reader unless a reader overrides a setting. Under `readers`, `rtd` is an identifier chosen by you. It corresponds to one serial port and one incoming CSV line.
+YAML indentation defines nesting. Use spaces, not tabs, for indentation (tab-separated *device data* is handled by `delimiter: tab`). Here, `defaults` applies to every reader unless a reader overrides a setting. Under `readers`, `rtd` is an identifier chosen by you. It corresponds to one serial port and one incoming line.
 
 ### The difference between reader, sensor, and field
 
 ```text
 reader  = one physical serial connection / one flat line
 sensor  = one logical group of consecutive values in that line
-field   = one numerical CSV column
+field   = one column of that line (saved, plot: false, or skip: true)
 ```
 
 For the current RTD line:
@@ -1688,7 +1770,7 @@ If the scale is connected through a different port, create a second top-level re
 
 ### Field types: optional, not busywork
 
-The reader already converts CSV text into numbers; it does not require every field to state `type: float`. Missing `type` defaults to `float`, so the concise form is valid:
+The reader already converts the text values into numbers; it does not require every field to state `type: float`. Missing `type` defaults to `float`, so the concise form is valid:
 
 ```yaml
 - {name: T_cal_C, unit: C}
@@ -1742,7 +1824,8 @@ The manager converts YAML into validated `ReaderSpec` records. Before deployment
 - `channels` equals the number of listed `fields`;
 - field names and ROOT-safe branch names do not collide;
 - only valid output formats (`csv`, `root`) and number types (`float`, `int`) are used;
-- `sample_line`, when present, contains the right number of values and compatible types.
+- `delimiter` is a supported separator, and `skip`/`plot` are `true` or `false`;
+- `sample_line`, when present, contains one value per field (skipped and disabled-sensor columns included) and compatible types for saved fields.
 
 It uses Python argument lists rather than a shell command string:
 
@@ -1791,10 +1874,10 @@ The serial reader has one task: convert one valid physical line into timestamped
 serial bytes
   -> UTF-8 decode (invalid characters ignored)
   -> strip newline
-  -> split by comma
-  -> validate count and number types
+  -> split by the reader's delimiter
+  -> validate count (skipped columns included) and number types of saved columns
   -> host UTC timestamp
-  -> CSV sink / ROOT sink / Influx queue
+  -> CSV sink / ROOT sink / Influx queue (plot: true fields only)
 ```
 
 If a line is incomplete, contains text, has the wrong number of columns, a non-number, a non-finite value (`nan`, `inf`), or a fractional value in an `int` field, it is counted and rejected. The process remains alive and waits for the next line. This is important when an Arduino resets and prints a startup message.
@@ -1836,19 +1919,21 @@ This version does not replay old database writes from CSV/ROOT automatically. Th
 
 | Code element | Purpose and reason it exists |
 |---|---|
-| `Channel` | Immutable sensor/field/unit/type record shared by parsing and all sinks. |
+| `Channel` | Immutable sensor/field/unit/type record, with its column position and `plot` setting, shared by parsing and all sinks. |
 | `display_name` | Produces human-readable CSV/Influx series identity. |
 | `root_name` | Produces a ROOT-safe branch identifier. |
 | `request_stop`, `should_stop` | Combine OS signals and optional manager stop-file into graceful shutdown state. |
 | `load_selected_config` | Selects one reader entry from the consolidated YAML. |
-| `load_channels` | Flattens enabled sensors/fields in YAML order into the exact expected serial-column layout. |
-| `parse_csv_line` | Splits by delimiter, handles optional leading column, validates count, finite numbers, and strict integers. |
+| `load_layout` | Flattens all sensors/fields in YAML order into the serial-column layout; returns the saved channels and the total values per line (skipped and disabled-sensor columns counted, not saved). |
+| `load_channels` | Returns only the saved channels from `load_layout`. |
+| `resolve_delimiter`, `split_fields`, `effective_delimiter` | Turn `delimiter` (`comma`, `tab`, `semicolon`, `space`, `auto`, or one symbol) into a splitter; the command line `--delimiter` overrides the YAML value. |
+| `parse_csv_line` | Splits by delimiter, handles optional leading column, validates the total count, picks the saved columns, and checks finite numbers and strict integers. Skipped columns are not parsed. |
 | `configured_sample_line` | Retrieves only the reader’s self-test sample; live acquisition never calls it for input. |
 | `validate_basename` | Keeps generated file paths inside the intended data directories. |
 | `utc_stamp` | Creates UTC filename timestamps. |
 | `CsvSink` | Opens a timestamped CSV, writes header/rows, flushes each row, and closes safely. |
 | `RootSink` | Defines a TTree schema, buffers typed NumPy arrays, extends the tree by batches, flushes, and closes. |
-| `InfluxSink` | Owns the bounded queue, Influx client, writer thread, point creation, error reporting, drain, and close. |
+| `InfluxSink` | Owns the bounded queue, Influx client, writer thread, point creation (only `plot: true` channels), error reporting, drain, and close. |
 | `looks_like_status_message` | Distinguishes normal device text/status output from a numeric record. |
 | `validate_environment` | Requires Influx URL/org/bucket/token before live acquisition starts. |
 | `parse_outputs` | Turns `csv`, `root`, or `csv,root` CLI text into a validated set. |
@@ -1979,6 +2064,25 @@ sample_line: "8281,0.2527,109.2492,33.939,33.958,20.673,20.692,0,152.4,1"
 
 Run `validate` before `resetscripts`. This creates no extra container because there remains one physical port.
 
+### B2. Hide or ignore values the device already sends
+
+If the firmware sends values you do not want in Grafana, or do not want at all,
+keep every field in order and mark them instead of deleting, moving, or renaming
+fields:
+
+```yaml
+        channels: 10
+        fields:
+          # ... the eight RTD fields ...
+          - {name: debug_v, unit: V, plot: false}   # CSV/ROOT only
+          - {name: spare, skip: true}               # ignored completely
+```
+
+The line must still contain all ten values, and `sample_line` must show all ten.
+Keeping names unchanged keeps the same InfluxDB series, so Grafana shows no
+duplicate or leftover channels. If the device separates values with tabs, set
+`delimiter: tab` on the reader and write tabs in `sample_line` as `\t`.
+
 ### C. Add a custom non-reader container
 
 Edit `compose.yaml` only for a service independent of serial-reader generation,
@@ -2031,7 +2135,7 @@ Do not put a manually written reader service in `compose.yaml`; generated reader
 
 ### D. Add a new output format or protocol
 
-CSV, ROOT, and Influx are implemented as output sinks in `serial_reader.py`. A real new format such as Parquet should follow the same shape: create a sink that opens, writes accepted rows, flushes, and closes; then extend validation and the allowed `outputs` list. A non-flat protocol (binary, JSON, TCP) is a larger change: keep the manager/configuration contract, but replace or extend the “read bytes -> parse numeric CSV” section. Do not introduce generic `drivers/` or `parsers/` folders until a second protocol actually exists.
+CSV, ROOT, and Influx are implemented as output sinks in `serial_reader.py`. A real new format such as Parquet should follow the same shape: create a sink that opens, writes accepted rows, flushes, and closes; then extend validation and the allowed `outputs` list. A non-flat protocol (binary, JSON, TCP) is a larger change: keep the manager/configuration contract, but replace or extend the “read bytes -> parse numeric line” section. Do not introduce generic `drivers/` or `parsers/` folders until a second protocol actually exists.
 
 ---
 
@@ -2046,7 +2150,7 @@ CSV, ROOT, and Influx are implemented as output sinks in `serial_reader.py`. A r
 | `data/root/` | ROOT acquisition files | Data only |
 | `logs/` | Manager/readers console logs on host systems | Inspect only |
 | `grafana/provisioning/` | Datasource and dashboard-provider definitions | Rarely |
-| `grafana/dashboards/` | Starter dashboard JSON | Optional, or edit/save in Grafana UI |
+| `grafana/dashboards/` | Dashboard JSON: overview and one graph per sensor | Optional, or edit/save in Grafana UI |
 | `reader/Dockerfile` | Repeatable Linux/RPi reader image | Only dependency/runtime changes |
 | `tests/` | Automated checks of reader/config/lifecycle behavior | Run, do not modify for normal deployment |
 | `scripts/tools/` | Non-runtime scaffolding helpers | Only when creating a new empty project shell |
@@ -2089,7 +2193,7 @@ Do not leave a debugging `sort(desc: true) |> limit(n: 20)` in a normal graph pa
 When using this repository as the basis of another deployment, follow this order rather than editing many files at once:
 
 1. Copy/clone the project and install Docker using Part I of this guide.
-2. Edit only `config/readers.yaml`: port, baud rate, sensors, fields, outputs, rotations, and `sample_line`.
+2. Edit only `config/readers.yaml`: port, baud rate, delimiter, sensors, fields (with `plot`/`skip` where needed), outputs, rotations, and `sample_line`.
 3. Run `init` so `.env` is created once; secure a copy of it.
 4. Run `configure` only if you prefer its guided prompts; otherwise direct YAML editing is enough.
 5. Run `validate` and fix every reported mismatch before connecting live acquisition.
@@ -2263,6 +2367,7 @@ The `influxdb-data`, `influxdb-config`, and `grafana-data` named volumes persist
 
 ```yaml
 defaults:                       # inherited by every reader unless overridden
+  delimiter: comma              # comma, tab, semicolon, space, auto, or one symbol
   baudrate: 115200
   outputs: [csv, root]
   measurement: arduino_data
@@ -2290,9 +2395,14 @@ Each reader uses this shape:
         fields:
           - {name: first_value, type: int, unit: count}
           - {name: second_value, unit: C}
+          - {name: third_value, unit: V, plot: false}   # CSV/ROOT only
+          - {name: unused, skip: true}                 # in the line, ignored
 ```
 
-`output_basename` controls only output file prefixes; it is validated so it cannot escape `data/csv` or `data/root`. `setup`, reader/sensor names, field names, and units become Influx tags/metadata and Grafana labels, so choose stable clear names.
+A reader may also set its own `delimiter`. With the extra fields above,
+`channels` would be 4 and the line must carry four values.
+
+`output_basename` controls only output file prefixes; it is validated so it cannot escape `data/csv` or `data/root`. `setup`, reader/sensor names, field names, and units become Influx tags/metadata and Grafana labels, so choose stable clear names. Renaming a field or moving it to another sensor creates a new series; the old one stays in InfluxDB until retention removes it. Use `plot: false` or `skip: true` to hide or drop a value instead.
 
 ### `reader/Dockerfile` and dependency files
 
@@ -2325,14 +2435,14 @@ COPY serial_reader.py reader_manager.py ./
 
 `reader_manager.py` parses YAML into `ReaderSpec` records, validates them, produces the Linux reader Compose overlay, supports the interactive configurator, runs self tests, and supervises host child reader processes.
 
-`serial_reader.py` is sensor-agnostic. It accepts command-line arguments from the manager, selects one reader configuration, opens its port, parses flat numeric CSV, and sends each accepted row to enabled CSV/ROOT/Influx sinks. Sensor-specific names/order live only in YAML.
+`serial_reader.py` is sensor-agnostic. It accepts command-line arguments from the manager, selects one reader configuration, opens its port, splits each flat numeric line with the reader's `delimiter`, keeps the saved columns, and sends each accepted row to enabled CSV/ROOT sinks and its `plot: true` values to InfluxDB. Sensor-specific names/order live only in YAML.
 
 ### Grafana provisioning YAML and dashboard JSON
 
 Section 11 is the authoritative, line-by-line explanation of this chain. In
 short: datasource YAML creates UID `influxdb-main`; provider YAML points Grafana
-at its mounted dashboard directory; JSON with UID `serial-sensor-overview`
-defines variables, panels, layout and queries; matching datasource UID references
+at its mounted dashboard directory; JSON with UIDs `serial-sensor-overview` and
+`serial-sensor-groups` defines variables, panels, layout and queries; matching datasource UID references
 join them. Keep credentials in `.env`, never dashboard JSON.
 
 ### Other executable scripts
@@ -2348,8 +2458,10 @@ join them. Keep credentials in `.env`, never dashboard JSON.
 
 ### Tests and documentation
 
-`tests/test_reader.py` tests CSV parsing, types, outputs, ROOT trees, and
-self-test behavior. `tests/test_reader_manager.py` tests YAML validation and
+`tests/test_reader.py` tests line parsing (including delimiters and
+`plot`/`skip` layouts), types, outputs, ROOT trees, InfluxDB channel selection,
+and self-test behavior. `tests/test_reader_manager.py` tests YAML validation
+(including `delimiter`, `plot`, `skip`, and disabled-sensor columns) and
 generated services. Shell smoke tests cover fresh-install, database-wipe, and
 external-drive safety. `docs/VALIDATION.md` records validation evidence; this
 implementation guide contains the design/source explanation. Neither document
@@ -2369,7 +2481,7 @@ were not overwritten.
 Preserved behavior:
 
 - the launcher owns serial-port selection and process startup;
-- every input is one flat comma-separated numeric line;
+- every input is one flat numeric line (comma-separated by default; other separators via `delimiter`);
 - sensor/channel order is configured rather than transmitted by name;
 - status text is printed but not stored as a measurement;
 - local files and InfluxDB are written in parallel;
@@ -2394,6 +2506,11 @@ safe basenames, explicit retention, and guarded destructive operations.
   value deliberately; it does not delete CSV/ROOT.
 - Changing `.env` credentials does not migrate an existing InfluxDB volume.
   Preserve the original `.env` with its volume.
+- InfluxDB series are identified by `setup`, sensor, and channel names. Renaming
+  or moving a field leaves the old series in place until retention removes it;
+  prefer `plot: false` / `skip: true` for hiding or dropping values.
+- Columns of `skip: true` fields and disabled sensors must still be sent by the
+  device; delete a sensor from the YAML if the device no longer sends it.
 - Column naming does not recreate unknown sensor-specific calculations from an
   older specialized program. Firmware/reader calculations must be implemented
   explicitly.

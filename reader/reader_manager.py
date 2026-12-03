@@ -78,19 +78,67 @@ def validate_output_basename(value: str, reader_name: str) -> str:
     return basename
 
 
+DELIMITER_NAMES = {
+    "comma": ",",
+    "tab": "\t",
+    "semicolon": ";",
+    "space": " ",
+    "whitespace": " ",
+    "auto": "auto",
+}
+
+
+def resolve_delimiter(value: object) -> str:
+    """Return ',', tab, ';', ' ' (any whitespace), 'auto', or one symbol."""
+    text = "," if value is None else str(value)
+    if text in {"\t", " "}:
+        return text
+    if text == "\\t":
+        return "\t"
+    key = text.strip().lower()
+    if key in DELIMITER_NAMES:
+        return DELIMITER_NAMES[key]
+    if len(key) == 1 and not key.isalnum() and key not in ".+-":
+        return key
+    raise ValueError(
+        f"delimiter {text!r} is not supported; use comma, tab, semicolon, "
+        "space, auto, or one symbol such as |"
+    )
+
+
+def split_fields(line: str, delimiter: str) -> list[str]:
+    """Split one data line; 'auto' picks tab, comma, semicolon, then spaces."""
+    line = line.strip()
+    if delimiter == "auto":
+        delimiter = next((d for d in ("\t", ",", ";") if d in line), " ")
+    if delimiter == " ":
+        return line.split()
+    return [part.strip() for part in line.split(delimiter)]
+
+
 def validate_sensor_config(data: dict[str, Any], reader_name: str) -> None:
+    """Check sensors, fields, delimiter, and sample_line for one reader.
+
+    Every field of every sensor is one column of the line, in YAML order.
+    Columns of a disabled sensor and fields with ``skip: true`` are counted but
+    not saved; ``plot: false`` fields are saved but not sent to InfluxDB.
+    """
     if not isinstance(data.get("sensors"), dict):
         raise ValueError(
             f"Reader '{reader_name}' must contain a 'sensors' mapping"
         )
 
-    enabled_fields: list[tuple[str, str]] = []
+    # One entry per column: (field name, type) when saved, None when skipped.
+    columns: list[tuple[str, str] | None] = []
     root_names: set[str] = {"timestamp_ns"}
     for sensor_name, sensor in data["sensors"].items():
-        if not isinstance(sensor, dict) or not sensor.get("enabled", False):
+        if not isinstance(sensor, dict):
             continue
+        sensor_enabled = bool(sensor.get("enabled", False))
         fields = sensor.get("fields", [])
-        if not isinstance(fields, list) or not fields:
+        if not isinstance(fields, list):
+            raise ValueError(f"Sensor '{sensor_name}' fields must be a list")
+        if sensor_enabled and not fields:
             raise ValueError(f"Enabled sensor '{sensor_name}' must define a non-empty fields list")
         declared = int(sensor.get("channels", len(fields)))
         if declared != len(fields):
@@ -101,6 +149,14 @@ def validate_sensor_config(data: dict[str, Any], reader_name: str) -> None:
             if not isinstance(field, dict):
                 raise ValueError(f"Sensor '{sensor_name}' field {index} must be a mapping")
             field_name = str(field.get("name", f"CH{index}"))
+            for flag in ("skip", "plot"):
+                if flag in field and not isinstance(field[flag], bool):
+                    raise ValueError(
+                        f"Sensor '{sensor_name}' field '{field_name}' {flag} must be true or false"
+                    )
+            if not sensor_enabled or field.get("skip", False):
+                columns.append(None)
+                continue
             dtype = str(field.get("type", "float")).lower()
             if dtype not in {"float", "int"}:
                 raise ValueError(
@@ -114,23 +170,42 @@ def validate_sensor_config(data: dict[str, Any], reader_name: str) -> None:
                     f"Reader '{reader_name}' has duplicate ROOT branch name: {root_name}"
                 )
             root_names.add(root_name)
-            enabled_fields.append((field_name, dtype))
+            columns.append((field_name, dtype))
 
-    if not enabled_fields:
-        raise ValueError(f"Reader '{reader_name}' sensor config has no enabled fields")
+    saved = [column for column in columns if column is not None]
+    if not saved:
+        raise ValueError(
+            f"Reader '{reader_name}' sensor config has no enabled fields "
+            "(every sensor is disabled or every field is skipped)"
+        )
+
+    try:
+        delimiter = resolve_delimiter(data.get("delimiter", ","))
+    except ValueError as error:
+        raise ValueError(f"Reader '{reader_name}' {error}") from None
 
     sample = data.get("sample_line")
     if sample is not None:
         if not isinstance(sample, str):
-            raise ValueError(f"Reader '{reader_name}' sample_line must be a quoted CSV string")
-        parts = [part.strip() for part in sample.split(",")]
-        if len(parts) != len(enabled_fields):
+            raise ValueError(f"Reader '{reader_name}' sample_line must be a quoted string")
+        parts = split_fields(sample, delimiter)
+        if len(parts) != len(columns):
+            skipped = len(columns) - len(saved)
+            detail = f" = {len(saved)} saved + {skipped} skipped" if skipped else ""
             raise ValueError(
                 f"Reader '{reader_name}' sample_line has {len(parts)} values; "
-                f"expected {len(enabled_fields)}"
+                f"expected {len(columns)}{detail} (delimiter {delimiter!r})"
             )
-        for text, (field_name, dtype) in zip(parts, enabled_fields):
-            value = float(text)
+        for text, column in zip(parts, columns):
+            if column is None:
+                continue
+            field_name, dtype = column
+            try:
+                value = float(text)
+            except ValueError:
+                raise ValueError(
+                    f"Reader '{reader_name}' sample field '{field_name}' is not a number: {text!r}"
+                ) from None
             if not math.isfinite(value):
                 raise ValueError(f"Reader '{reader_name}' sample field '{field_name}' is not finite")
             if dtype == "int" and not value.is_integer():
@@ -289,6 +364,13 @@ def configure(path: Path, available_ports: list[str]) -> None:
         answer = input(f"  Baudrate [{effective.get('baudrate', 115200)}]: ").strip()
         if answer:
             raw["baudrate"] = int(answer)
+        current_delimiter = effective.get("delimiter", "comma")
+        answer = input(
+            f"  Delimiter comma, tab, semicolon, space, auto [{current_delimiter}]: "
+        ).strip()
+        if answer:
+            resolve_delimiter(answer)
+            raw["delimiter"] = answer.lower()
         current_outputs = ",".join(
             normalize_outputs(effective.get("outputs", ["csv", "root"]))
         )

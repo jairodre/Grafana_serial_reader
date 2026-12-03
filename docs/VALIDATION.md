@@ -2,6 +2,36 @@
 
 Validation date: 2026-07-16 (America/Denver)
 
+## 2026-12-02 update: `delimiter`, `plot: false`, `skip: true`
+
+Tested on a copy of the project with all packages from `reader/requirements.txt`:
+
+- 26 Python unit tests pass (18 existing plus 8 new): tab/auto/space separators,
+  rejected separator names, skipped and disabled-sensor columns counted but not
+  saved, skipped columns not parsed, `plot: false` channels not sent to InfluxDB,
+  self-test CSV/ROOT containing only saved columns, and non-boolean `skip`.
+- `validate` and `selftest` pass with the shipped `readers.yaml` and with a
+  10-value tab-separated RTD layout (1 field skipped, 1 field `plot: false`).
+- Live run through a pseudo-terminal serial port and a local fake InfluxDB
+  endpoint: CSV and ROOT held the 9 saved columns, only the 8 plotted channels
+  were written to InfluxDB, and a 3-value line was rejected with the expected
+  count message.
+
+Behaviour change: a sensor with `enabled: false` now still occupies its columns
+in the line (they are skipped). Previously its columns were removed from the
+expected count.
+
+Grafana dashboard `grafana/dashboards/serial-by-sensor.json` (“Serial Sensors by
+Group”, UID `serial-sensor-groups`) was generated from `serial-overview.json`.
+Checked here: valid JSON, unique UID, every datasource reference is
+`influxdb-main`, panel repeat variable exists, and the original dashboard is
+unchanged. Not yet checked in a running Grafana.
+
+Not tested in this environment: Docker image rebuild and reader containers on a
+Raspberry Pi, Grafana display, PowerShell launcher, and packaged reader binaries.
+`tests/test_freshinstall.sh` and `tests/test_wipedatabase.sh` fail both before and
+after this change because the repository has no `data/csv` directory.
+
 ## Passed in this delivery environment
 
 - The concise README links to one authoritative `docs/IMPLEMENTATION_GUIDE.md`. The guide now unifies installation, configuration ownership, container/image/volume behavior, launcher functions, Bash/PowerShell syntax, YAML/JSON, reader code flow, CSV/ROOT behavior, the complete Grafana datasource/provider/dashboard import chain, InfluxDB concepts, extension recipes, source/design history, tests, and external-HDD safety.
@@ -67,6 +97,7 @@ bash -n scripts/dashboard.sh scripts/package_reader_mac.sh \
   tests/test_external_data_setup.sh tests/test_external_data_removal.sh
 
 python3 -m json.tool grafana/dashboards/serial-overview.json
+python3 -m json.tool grafana/dashboards/serial-by-sensor.json
 
 # YAML/JSON parsing and the Grafana cross-file assertions were run with
 # the dependency-backed validation interpreter described below.

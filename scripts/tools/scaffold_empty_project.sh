@@ -15,4 +15,5 @@ touch "$PROJECT_PATH"/scripts/tools/{scaffold_empty_project.sh,scaffold_empty_pr
 touch "$PROJECT_PATH"/grafana/provisioning/datasources/influxdb.yaml
 touch "$PROJECT_PATH"/grafana/provisioning/dashboards/default.yaml
 touch "$PROJECT_PATH"/grafana/dashboards/serial-overview.json
+touch "$PROJECT_PATH"/grafana/dashboards/serial-by-sensor.json
 find "$PROJECT_PATH" -print

@@ -127,6 +127,35 @@ class ReaderManagerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "sample_line has 1 values"):
                 manager.load_specs(path, ROOT)
 
+    def test_skipped_and_disabled_columns_count_in_sample_line(self) -> None:
+        layout = {
+            "enabled": True,
+            "port": "COM7",
+            "sample_line": "1,2,3,4",
+            "sensors": {
+                "Main": {
+                    "enabled": True,
+                    "fields": [{"name": "a"}, {"name": "b", "skip": True}, {"name": "c", "plot": False}],
+                },
+                "Off": {"enabled": False, "fields": [{"name": "d"}]},
+            },
+        }
+        manager.validate_sensor_config(layout, "ok")
+        with self.assertRaisesRegex(ValueError, r"expected 4 = 2 saved \+ 2 skipped"):
+            manager.validate_sensor_config({**layout, "sample_line": "1,2"}, "short")
+        layout["sensors"]["Main"]["fields"][1]["skip"] = "yes"
+        with self.assertRaisesRegex(ValueError, "skip must be true or false"):
+            manager.validate_sensor_config(layout, "bad")
+
+    def test_tab_delimiter_sample_line(self) -> None:
+        layout = {
+            **reader("COM8", [{"name": "a"}, {"name": "b"}]),
+            "delimiter": "tab",
+            "sample_line": "1\t2",
+        }
+        manager.validate_sensor_config(layout, "tab")
+        with self.assertRaisesRegex(ValueError, "not supported"):
+            manager.validate_sensor_config({**layout, "delimiter": "colon"}, "bad")
 
 if __name__ == "__main__":
     unittest.main()

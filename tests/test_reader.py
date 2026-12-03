@@ -73,9 +73,21 @@ class ReaderTests(unittest.TestCase):
 
     def test_reader_entry_supplies_its_self_test_sample(self) -> None:
         sample = reader.configured_sample_line(self.config, self.channels, "rtd")
-        values = reader.parse_csv_line(sample, self.channels)
+        delimiter = reader.resolve_delimiter(
+            reader.load_selected_config(self.config, "rtd").get("delimiter", ",")
+        )
+        values = reader.parse_csv_line(sample, self.channels, delimiter=delimiter)
         self.assertEqual(values[0], 8281)
         self.assertAlmostEqual(values[5], 20.673)
+
+    def test_tab_auto_and_space_delimiters(self) -> None:
+        line = "8281\t0.25\t109.2\t33.9\t33.9\t20.6\t20.6\t0"
+        for name in ("tab", "auto", "space"):
+            delimiter = reader.resolve_delimiter(name)
+            values = reader.parse_csv_line(line, self.channels, delimiter=delimiter)
+            self.assertEqual(values[0], 8281)
+        with self.assertRaisesRegex(ValueError, "not supported"):
+            reader.resolve_delimiter("x")
 
     def test_one_file_selects_different_reader_layouts(self) -> None:
         scale = reader.load_channels(self.config, "scale")
@@ -145,6 +157,101 @@ class ReaderTests(unittest.TestCase):
                 target = Path(temp) / "self-test"
                 self.assertEqual(bool(list((target / "csv").glob("*.csv"))), expected_csv)
                 self.assertEqual(bool(list((target / "root").glob("*.root"))), expected_root)
+
+
+LAYOUT_YAML = """
+readers:
+  mixed:
+    delimiter: tab
+    sensors:
+      A:
+        enabled: true
+        channels: 3
+        fields:
+          - {name: a, type: int}
+          - {name: spare, skip: true}
+          - {name: c, unit: V, plot: false}
+      Off:
+        enabled: false
+        channels: 2
+        fields:
+          - {name: x}
+          - {name: y}
+      B:
+        enabled: true
+        channels: 1
+        fields:
+          - {name: d, unit: C}
+    sample_line: "1\\tnot-a-number\\t3.5\\t9\\t9\\t6.25"
+"""
+
+
+class PlotSkipTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.config = Path(self.temp.name) / "readers.yaml"
+        self.config.write_text(LAYOUT_YAML, encoding="utf-8")
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def test_layout_counts_skipped_and_disabled_columns(self) -> None:
+        channels, columns = reader.load_layout(self.config, "mixed")
+        self.assertEqual(columns, 6)
+        self.assertEqual([c.display_name for c in channels], ["A.a", "A.c", "B.d"])
+        self.assertEqual([c.column for c in channels], [0, 2, 5])
+        self.assertEqual([c.plot for c in channels], [True, False, True])
+
+    def test_skipped_columns_are_not_parsed_or_saved(self) -> None:
+        channels, columns = reader.load_layout(self.config, "mixed")
+        values = reader.parse_csv_line(
+            "1\tnot-a-number\t3.5\t9\t9\t6.25", channels, delimiter="\t", columns=columns
+        )
+        self.assertEqual(values, [1, 3.5, 6.25])
+        with self.assertRaisesRegex(ValueError, r"expected 6 values \(3 saved \+ 3 skipped\)"):
+            reader.parse_csv_line("1\t2\t3", channels, delimiter="\t", columns=columns)
+
+    def test_plot_false_is_not_sent_to_influxdb(self) -> None:
+        from unittest.mock import Mock
+
+        from influxdb_client import Point
+
+        channels, _ = reader.load_layout(self.config, "mixed")
+        sink = reader.InfluxSink.__new__(reader.InfluxSink)
+        sink._Point = Point
+        sink._write_api = Mock()
+        sink.channels = channels
+        sink.measurement, sink.setup, sink.bucket, sink.org = "m", "s", "b", "o"
+        sink._write_now(datetime.now(timezone.utc), [1, 3.5, 6.25])
+        points = sink._write_api.write.call_args.kwargs["record"]
+        self.assertEqual(
+            sorted(point.to_line_protocol().split(",channel=")[1].split(",")[0] for point in points),
+            ["a", "d"],
+        )
+
+    def test_self_test_saves_only_kept_columns(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            args = reader.build_parser().parse_args(
+                ["--self-test", "--config", str(self.config), "--reader", "mixed",
+                 "--data-dir", temp, "--outputs", "csv,root"]
+            )
+            self.assertEqual(reader.self_test(args), 0)
+            csv_file = next((Path(temp) / "self-test" / "csv").glob("*.csv"))
+            header, row = csv_file.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(header.split(",")[2:], ["A.a", "A.c", "B.d"])
+            self.assertEqual(row.split(",")[2:], ["1", "3.5", "6.25"])
+            root_file = next((Path(temp) / "self-test" / "root").glob("*.root"))
+            with uproot.open(root_file) as handle:
+                self.assertEqual(
+                    set(handle["sensor_data"].keys()), {"timestamp_ns", "A_a", "A_c", "B_d"}
+                )
+
+    def test_skip_must_be_true_or_false(self) -> None:
+        self.config.write_text(
+            LAYOUT_YAML.replace("skip: true", 'skip: "maybe"'), encoding="utf-8"
+        )
+        with self.assertRaisesRegex(ValueError, "must be true or false"):
+            reader.load_layout(self.config, "mixed")
 
 
 if __name__ == "__main__":

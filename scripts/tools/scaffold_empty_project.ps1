@@ -16,7 +16,7 @@ $Files = @(
     "scripts\package_reader_windows.ps1", "scripts\use_external_data.sh", "scripts\remove_external_data.sh",
     "scripts\tools\scaffold_empty_project.sh", "scripts\tools\scaffold_empty_project.ps1",
     "grafana\provisioning\datasources\influxdb.yaml", "grafana\provisioning\dashboards\default.yaml",
-    "grafana\dashboards\serial-overview.json"
+    "grafana\dashboards\serial-overview.json", "grafana\dashboards\serial-by-sensor.json"
 )
 
 foreach ($Directory in $Directories) {

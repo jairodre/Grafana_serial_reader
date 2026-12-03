@@ -1,4 +1,5 @@
 defaults:
+  delimiter: comma   # comma, tab, semicolon, space, or auto
   baudrate: 115200
   outputs: [csv, root]
   measurement: arduino_data
@@ -7,6 +8,12 @@ defaults:
   root_rotate_hours: 24
   device_reset_seconds: 2
 
+# Every field is one value of the serial line, in order (across all sensors):
+#   - {name: T_C, unit: C}                 saved to CSV/ROOT and sent to Grafana
+#   - {name: dbg, unit: V, plot: false}    saved to CSV/ROOT, not sent to Grafana
+#   - {name: spare, skip: true}            must be in the line, but is ignored
+# A sensor with enabled: false skips all of its columns (they must still be in the line).
+# delimiter can also be set per reader; write tabs in sample_line as \t inside quotes.
 readers:
   rtd:
     enabled: true
