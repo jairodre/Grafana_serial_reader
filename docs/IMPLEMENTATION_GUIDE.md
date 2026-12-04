@@ -346,7 +346,9 @@ lab-dashboard/
 │
 ├── examples/                COPY FROM   never loaded by the system
 │   ├── README.md                 what each example shows
-│   ├── readers.starter.yaml      default setup; freshinstall resets config/ to it
+│   ├── readers.starter.yaml      one disabled reader; freshinstall resets config/ to it
+│   ├── complete-example.yaml     the fully explained example from README.md
+│   ├── rtd-8-values.yaml
 │   ├── current-sensor-tab-11-values.yaml
 │   ├── scale.yaml
 │   ├── two-devices-two-dashboards.yaml
@@ -769,15 +771,27 @@ test the expected column count, numeric conversions, selected output mode, CSV w
 
 ### Configure interactively or edit directly
 
-The interactive command selects reader enabled state, ports, baudrates, delimiters, outputs, and rotation choices:
+The shipped `config/readers.yaml` (a copy of `examples/readers.starter.yaml`)
+has one generic reader, `device1`, with four fields and `enabled: false`.
+`configure` sets it up step by step:
 
 ```bash
 ./dashboard.sh configure
 ```
 
-Then use an editor when changing sensor names, field order, units, `plot`/`skip` settings, or `sample_line`.
-`configure` rewrites `readers.yaml` and drops its comments; `readers.starter.yaml`
-keeps the commented reference:
+| Question | What it does |
+|---|---|
+| `Enable reader 'device1'?` | `y` continues; `n` saves the file with the reader disabled and prints what to edit by hand (no error) |
+| `Port`, `Baudrate` | Pick a listed port by number or type one |
+| `Separator between values` | `comma`, `tab`, `semicolon`, `space`, or `auto`; the example `sample_line` is rewritten with the new separator so validation keeps passing |
+| `Paste one line exactly as your device sends it` | Enter keeps the fields. A pasted line becomes `sample_line` when its value count matches the fields; otherwise `configure` offers to replace the fields with that many generic ones (`CH1` … `CHn`). A line that is not all numbers with the chosen separator is refused and asked again |
+| `Saved files`, rotation hours, `Output basename` | Local CSV/ROOT output |
+
+You never enter a channel count: it comes from the fields or from the pasted
+line. Use an editor afterwards to rename fields, add units, split them into
+sensors for separate graphs, or set `plot`/`skip`/`title`/`dashboard`.
+`configure` rewrites `readers.yaml` and drops its comments; `examples/` keeps
+commented references:
 
 ```bash
 nano config/readers.yaml
@@ -1121,8 +1135,10 @@ row: <reader name> (<port>)
   ...
 row: <next reader on this dashboard> (<port>)
   ...
-row (collapsed): All stored channels of these readers (includes old or renamed ones)
 ```
+
+Each reader is one section (row) named `<reader name> (<port>)`; all of that
+reader's graphs sit inside it, and clicking the section header folds it.
 
 How `readers.yaml` maps onto it:
 
@@ -1182,9 +1198,8 @@ from(bucket: v.defaultBucket)
 The latest-values panel uses the same filters with `|> last()` instead of
 `aggregateWindow`. Because channels are listed explicitly, renamed, removed, or
 regrouped channels leave the graphs as soon as the dashboard is regenerated.
-Their old data stays in InfluxDB until retention removes it and can still be
-seen in the collapsed **All stored channels of these readers** row at the
-bottom, which shows every stored channel of the dashboard's `setup` names.
+Their old data stays in InfluxDB until retention removes it; to look at it,
+use Grafana **Explore** with the InfluxDB datasource.
 
 `v.windowPeriod` is chosen by Grafana from the time range and panel width;
 `last` keeps the newest value in each window. Do not add `group(columns: ...)`
@@ -1793,7 +1808,7 @@ sensor  = one logical group of consecutive values in that line
 field   = one column of that line (saved, plot: false, or skip: true)
 ```
 
-For the current RTD line:
+For an RTD board line (`examples/rtd-8-values.yaml`):
 
 ```text
 8281,0.2527161,109.2492,33.939,33.958,20.673,20.692,0
@@ -1836,7 +1851,7 @@ Changing one does not conflict with the other. Files are created below `data/csv
 
 `sample_line` is **not sent to the microcontroller and never used as live data**. It is a representative line used by `validate` and `selftest` to prove that the field count/types match the expected protocol. Keep it updated when you change the layout. Delete neither the actual hardware reader nor the live serial flow uses this value.
 
-`readers.starter.yaml` is simply the reset template. `freshinstall` restores `readers.yaml` from it so an accidental experimental configuration is not silently retained. Daily use only requires `readers.yaml`.
+`readers.starter.yaml` (one disabled generic reader) is the reset template. `freshinstall` restores `readers.yaml` from it so an accidental experimental configuration is not silently retained. Daily use only requires `readers.yaml`.
 
 ---
 
@@ -2186,7 +2201,7 @@ CSV, ROOT, and Influx are implemented as output sinks in `serial_reader.py`. A r
 | `data/root/` | ROOT acquisition files | Data only |
 | `app/runtime/logs/` | Manager/readers console logs on host systems | Inspect only |
 | `app/grafana/provisioning/` | Datasource and dashboard-provider definitions | Rarely |
-| `app/grafana/dashboards/` | Dashboard JSON generated from `readers.yaml` | Do not edit; use Grafana **Save as** or add another JSON file |
+| `app/grafana/dashboards/` | Dashboard JSON generated from `readers.yaml` (generated files are ignored by git) | Do not edit; use Grafana **Save as** or add another JSON file |
 | `app/reader/Dockerfile` | Repeatable Linux/RPi reader image | Only dependency/runtime changes |
 | `app/tests/` | Automated checks of reader/config/lifecycle behavior | Run, do not modify for normal deployment |
 | `app/tools/` | Packaging and external-drive scripts | Only for those optional tasks |
@@ -2500,8 +2515,10 @@ join them. Keep credentials in `.env`, never dashboard JSON.
 `app/tests/test_reader.py` tests line parsing (including delimiters and
 `plot`/`skip` layouts), types, outputs, ROOT trees, InfluxDB channel selection,
 and self-test behavior. `app/tests/test_reader_manager.py` tests YAML validation
-(including `delimiter`, `plot`, `skip`, and disabled-sensor columns) and
-generated services. Shell smoke tests cover fresh-install, database-wipe, and
+(including `delimiter`, `plot`, `skip`, and disabled-sensor columns), generated
+services and dashboards, every file in `examples/`, and the `configure` dialogue
+with scripted answers. The tests use their own `app/tests/fixtures/readers.yaml`,
+never your `config/readers.yaml`. Shell smoke tests cover fresh-install, database-wipe, and
 external-drive safety. `docs/VALIDATION.md` records validation evidence; this
 implementation guide contains the design/source explanation. Neither document
 runs during acquisition.

@@ -62,6 +62,25 @@ generated files in `app/runtime/`; `.gitignore` added; scaffold helpers removed)
 - Not run here: real `docker compose` (path resolution checked against the
   Docker documentation), `dashboard.ps1`, and the packaging scripts.
 
+## 2026-12-03 update: `configure` and starter configuration
+
+- The starter (`examples/readers.starter.yaml` = shipped `config/readers.yaml`)
+  is one generic reader `device1` (4 fields, `enabled: false`); the former RTD
+  reader is `examples/rtd-8-values.yaml`. Tests use their own fixture
+  `app/tests/fixtures/readers.yaml`.
+- `configure` with scripted answers (unit tests and through `dashboard.sh` on the
+  Linux path): answering `n` saves the file disabled and prints what to edit, with
+  exit code 0; choosing `tab` rewrites the example `sample_line` with tabs and
+  validates; a pasted 6-value line creates `CH1`..`CH6`; a line split by the
+  wrong separator is refused and asked again; declining generic fields keeps
+  the fields.
+- With no reader enabled: `validate`/`start` stop with a message pointing to
+  `configure` and `examples/`; `startservices` works and generates no dashboard.
+- Generated dashboard files are no longer tracked by git
+  (`app/grafana/dashboards/` keeps a `.gitkeep`).
+- 36 Python unit tests and 4 shell tests pass; every example except the disabled
+  starter passes `selftest`.
+
 ## Passed in this delivery environment
 
 - The concise README links to one authoritative `docs/IMPLEMENTATION_GUIDE.md`. The guide now unifies installation, configuration ownership, container/image/volume behavior, launcher functions, Bash/PowerShell syntax, YAML/JSON, reader code flow, CSV/ROOT behavior, the complete Grafana datasource/provider/dashboard import chain, InfluxDB concepts, extension recipes, source/design history, tests, and external-HDD safety.

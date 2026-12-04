@@ -1,0 +1,76 @@
+# Test fixture: three readers (rtd enabled; scale and opc4 disabled).
+# Used only by app/tests; never loaded by the launcher.
+#
+defaults:
+  delimiter: comma   # comma, tab, semicolon, space, or auto
+  baudrate: 115200
+  outputs: [csv, root]
+  measurement: arduino_data
+  root_batch_size: 64
+  csv_rotate_hours: 24
+  root_rotate_hours: 24
+  device_reset_seconds: 2
+
+# Every field is one value of the serial line, in order (across all sensors):
+#   - {name: T_C, unit: C}                 saved to CSV/ROOT and sent to Grafana
+#   - {name: dbg, unit: V, plot: false}    saved to CSV/ROOT, not sent to Grafana
+#   - {name: spare, skip: true}            must be in the line, but is ignored
+# A sensor with enabled: false skips all of its columns (they must still be in the line).
+# Each sensor gets its own Grafana graph; add `title: My graph` to a sensor to name it,
+# and give several sensors the same title to draw them in one graph.
+# Add `dashboard: Name` to a reader (or under defaults) to put its graphs on their own
+# Grafana dashboard; readers without it go to "Serial Sensor Overview".
+# delimiter can also be set per reader; write tabs in sample_line as \t inside quotes.
+readers:
+  rtd:
+    enabled: true
+    port: /dev/ttyACM0
+    output_basename: rtd_data
+    setup: rtd_setup
+    sample_line: "8281,0.2527161,109.2492,33.939,33.958,20.673,20.692,0"
+    sensors:
+      RTD1:
+        enabled: true
+        channels: 8
+        fields:
+          - {name: raw, type: int, unit: ADC}
+          - {name: ratio, unit: ratio}
+          - {name: R_rtd_ohm, unit: ohm}
+          - {name: T_raw_C, unit: C}
+          - {name: T_raw_kal_C, unit: C}
+          - {name: T_cal_C, unit: C}
+          - {name: T_cal_kal_C, unit: C}
+          - {name: fault_decimal, type: int, unit: code}
+
+  scale:
+    enabled: false
+    port: /dev/ttyACM1
+    baudrate: 9600
+    output_basename: scale_data
+    outputs: [csv]
+    setup: scale_setup
+    sample_line: "12345,125.5"
+    sensors:
+      Scale:
+        enabled: true
+        channels: 2
+        fields:
+          - {name: raw, unit: count}
+          - {name: weight, unit: g}
+
+  opc4:
+    enabled: false
+    port: /dev/ttyACM2
+    output_basename: opc4_data
+    outputs: [root]
+    setup: opc4_setup
+    sample_line: "1.0,2.0,3.0,4.0"
+    sensors:
+      OPC4:
+        enabled: true
+        channels: 4
+        fields:
+          - {name: CH0, unit: V}
+          - {name: CH1, unit: V}
+          - {name: CH2, unit: V}
+          - {name: CH3, unit: V}

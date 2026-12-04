@@ -217,7 +217,9 @@ def validate_sensor_config(data: dict[str, Any], reader_name: str) -> None:
                 )
 
 
-def load_specs(path: Path, project_root: Path) -> list[ReaderSpec]:
+def load_specs(
+    path: Path, project_root: Path, allow_none_enabled: bool = False
+) -> list[ReaderSpec]:
     data = read_yaml(path)
     defaults = data.get("defaults", {}) or {}
     if not isinstance(defaults, dict):
@@ -279,8 +281,12 @@ def load_specs(path: Path, project_root: Path) -> list[ReaderSpec]:
         basenames.add(spec.output_basename)
         specs.append(spec)
 
-    if not specs:
-        raise ValueError("No reader instances are enabled in readers.yaml")
+    if not specs and not allow_none_enabled:
+        raise ValueError(
+            "No reader is enabled in readers.yaml. Run the launcher's configure command, "
+            "or set enabled: true on a reader whose fields match your device "
+            "(ready-made setups are in examples/)"
+        )
     return specs
 
 
@@ -351,17 +357,94 @@ def reader_program(project_root: Path) -> list[str]:
     return [sys.executable, "-u", str(project_root / "app" / "reader" / "serial_reader.py")]
 
 
+def delimiter_joiner(delimiter: str) -> str:
+    """Character used to write a sample line for a resolved delimiter."""
+    return "," if delimiter == "auto" else delimiter
+
+
+def reader_columns(reader: dict[str, Any]) -> list[str]:
+    """Every field of every sensor of a reader, in line order ("Sensor.field")."""
+    names: list[str] = []
+    for sensor_name, sensor in (reader.get("sensors") or {}).items():
+        if not isinstance(sensor, dict):
+            continue
+        for index, field in enumerate(sensor.get("fields") or []):
+            if isinstance(field, dict):
+                names.append(f"{sensor_name}.{field.get('name', f'CH{index + 1}')}")
+    return names
+
+
+def ask_device_line(raw: dict[str, Any], effective: dict[str, Any], delimiter: str) -> None:
+    """Optionally take one pasted device line and make the fields match it."""
+    columns = reader_columns(effective)
+    preview = ", ".join(columns[:4]) + (", ..." if len(columns) > 4 else "")
+    print(f"  This reader expects {len(columns)} values per line: {preview}")
+    while True:
+        line = input(
+            "  Paste one line exactly as your device sends it (Enter keeps these fields): "
+        ).strip()
+        if not line:
+            return
+        parts = split_fields(line, delimiter)
+        try:
+            for part in parts:
+                float(part)
+        except ValueError:
+            print(
+                f"  Not every value is a number when split by {delimiter!r}. "
+                "Check the separator above, paste again, or press Enter to skip."
+            )
+            continue
+        if len(parts) == len(columns):
+            raw["sample_line"] = line
+            print(f"  OK: {len(parts)} values match the {len(columns)} fields.")
+            return
+        print(f"  Your line has {len(parts)} values; this reader has {len(columns)} fields.")
+        reply = input(
+            f"  Replace the fields with {len(parts)} generic ones "
+            f"(CH1..CH{len(parts)}, rename them later in readers.yaml)? [Y/n]: "
+        ).strip().lower()
+        if reply in {"", "y", "yes"}:
+            raw["sensors"] = {
+                "Sensor1": {
+                    "enabled": True,
+                    "channels": len(parts),
+                    "fields": [{"name": f"CH{index}"} for index in range(1, len(parts) + 1)],
+                }
+            }
+            raw["sample_line"] = line
+            print(f"  Created fields CH1..CH{len(parts)} in sensor 'Sensor1'.")
+        else:
+            print("  Fields kept. Edit them in config/readers.yaml to match your device.")
+        return
+
+
+NO_READER_WARNING = """
+WARNING: no reader is enabled, so nothing will be acquired.
+{path} was saved with every reader set to enabled: false.
+Edit it so it matches what your serial device sends:
+  - one field per value, in the order the device sends them;
+  - delimiter: the separator between the values (comma, tab, semicolon, space);
+  - sample_line: one real line copied from the device;
+  - enabled: true on the reader.
+Ready-made setups are in examples/ (see examples/README.md). Then run the
+launcher's validate command (./dashboard.sh validate or .\\dashboard.ps1 validate),
+or run configure again and answer y.
+"""
+
+
 def configure(path: Path, available_ports: list[str]) -> None:
     data = read_yaml(path)
     defaults = data.get("defaults", {}) or {}
     readers = data["readers"]
-    print("\nConfigure reader instances. Press Enter to keep the value shown.\n")
+    shown = f"{path.parent.name}/{path.name}"
+    print(f"\nSet up the readers in {shown}. Press Enter to keep the value shown.\n")
     for name, raw in readers.items():
         if not isinstance(raw, dict):
             continue
         effective = {**defaults, **raw}
         default_enabled = bool(raw.get("enabled", False))
-        answer = input(f"Enable '{name}'? [{'Y/n' if default_enabled else 'y/N'}]: ").strip().lower()
+        answer = input(f"Enable reader '{name}'? [{'Y/n' if default_enabled else 'y/N'}]: ").strip().lower()
         enabled = default_enabled if not answer else answer in {"y", "yes"}
         raw["enabled"] = enabled
         if not enabled:
@@ -379,13 +462,23 @@ def configure(path: Path, available_ports: list[str]) -> None:
         answer = input(f"  Baudrate [{effective.get('baudrate', 115200)}]: ").strip()
         if answer:
             raw["baudrate"] = int(answer)
-        current_delimiter = effective.get("delimiter", "comma")
+
+        old_delimiter = resolve_delimiter(effective.get("delimiter", ","))
         answer = input(
-            f"  Delimiter comma, tab, semicolon, space, auto [{current_delimiter}]: "
+            f"  Separator between values: comma, tab, semicolon, space, auto "
+            f"[{effective.get('delimiter', 'comma')}]: "
         ).strip()
         if answer:
-            resolve_delimiter(answer)
+            new_delimiter = resolve_delimiter(answer)
             raw["delimiter"] = answer.lower()
+        else:
+            new_delimiter = old_delimiter
+        sample = effective.get("sample_line")
+        if new_delimiter != old_delimiter and isinstance(sample, str):
+            # Keep the example line valid: rewrite it with the new separator.
+            raw["sample_line"] = delimiter_joiner(new_delimiter).join(split_fields(sample, old_delimiter))
+        ask_device_line(raw, {**defaults, **raw}, new_delimiter)
+
         current_outputs = ",".join(
             normalize_outputs(effective.get("outputs", ["csv", "root"]))
         )
@@ -417,12 +510,16 @@ def configure(path: Path, available_ports: list[str]) -> None:
     try:
         with temporary.open("w", encoding="utf-8") as stream:
             yaml.safe_dump(data, stream, sort_keys=False, default_flow_style=False)
-        specs = load_specs(temporary, path.parent.parent)
+        specs = load_specs(temporary, path.parent.parent, allow_none_enabled=True)
         validate_specs(specs, check_ports=False)
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
-    print(f"\nSaved and validated {path}")
+    if not specs:
+        print(NO_READER_WARNING.format(path=shown))
+        return
+    print(f"\nSaved and validated {shown}")
+    print("Next: run selftest, then start (or resetscripts if already running).")
 
 
 def compose_overlay(specs: list[ReaderSpec]) -> str:
@@ -666,47 +763,6 @@ def build_dashboard(title: str, readers: list[dict[str, Any]]) -> dict[str, Any]
             )
             y += 9
 
-    setups = sorted({reader["setup"] for reader in readers})
-    setup_filter = " or ".join(f"r.setup == {flux_string(setup)}" for setup in setups)
-    all_channels_query = "\n".join([
-        "from(bucket: v.defaultBucket)",
-        "  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)",
-        f'  |> filter(fn: (r) => r._field == "value" and ({setup_filter}))',
-        "  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)",
-        '  |> yield(name: "series")',
-    ])
-    panels.append(
-        {
-            "type": "row",
-            "id": new_id(),
-            "title": "All stored channels of these readers (includes old or renamed ones)",
-            "collapsed": True,
-            "gridPos": {"h": 1, "w": 24, "x": 0, "y": y},
-            "panels": [
-                {
-                    "type": "timeseries",
-                    "id": new_id(),
-                    "title": "All stored channels",
-                    "datasource": DATASOURCE,
-                    "gridPos": {"h": 12, "w": 24, "x": 0, "y": y + 1},
-                    "fieldConfig": {
-                        "defaults": {
-                            "displayName": "${__field.labels.setup}/" + display_name,
-                            "custom": {"drawStyle": "line", "lineWidth": 1, "showPoints": "auto"},
-                        },
-                        "overrides": [],
-                    },
-                    "options": {
-                        "legend": {"calcs": [], "displayMode": "list", "placement": "bottom",
-                                   "showLegend": True},
-                        "tooltip": {"mode": "multi", "sort": "none"},
-                    },
-                    "targets": [{"datasource": DATASOURCE, "refId": "A", "query": all_channels_query}],
-                }
-            ],
-        }
-    )
-
     return {
         "annotations": {"list": []},
         "description": f"{GENERATED_MARKER} by the launcher on start, startservices, and "
@@ -892,7 +948,7 @@ def main() -> int:
         if args.configure:
             configure(config_path, args.ports)
             return 0
-        specs = load_specs(config_path, project_root)
+        specs = load_specs(config_path, project_root, allow_none_enabled=bool(args.write_dashboards))
         validate_specs(specs, args.check_ports)
         if args.validate:
             for spec in specs:
@@ -903,6 +959,8 @@ def main() -> int:
             return 0
         if args.write_dashboards:
             result = write_dashboards(config_path, args.write_dashboards.resolve())
+            if not specs:
+                print("No reader is enabled: no Grafana dashboards are generated.")
             for state in ("updated", "unchanged", "removed"):
                 for label in result[state]:
                     print(f"Dashboard {state}: {label}")

@@ -435,7 +435,8 @@ function Show-Help {
 @"
 Usage: .\dashboard.ps1 init|configure|validate|startservices|start|stop|restartall|resetscripts|logs|alllogs|status|credentials|retention|selftest|wipedatabase|freshinstall
   init          generate InfluxDB/Grafana credentials in .env
-  configure     enable readers; select each COM port, baudrate, and CSV/ROOT output
+  configure     set up the reader step by step: COM port, baud rate, separator, a pasted
+                device line (creates matching fields), and saved file types
   validate      validate reader YAML without opening COM ports
   startservices start only InfluxDB and Grafana (useful before hardware is connected)
   start         start databases plus every enabled reader

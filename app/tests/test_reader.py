@@ -22,7 +22,7 @@ SPEC.loader.exec_module(reader)
 
 class ReaderTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.config = ROOT / "config" / "readers.yaml"
+        self.config = APP / "tests" / "fixtures" / "readers.yaml"
         self.channels = reader.load_channels(self.config, "rtd")
 
     def test_output_selection(self) -> None:

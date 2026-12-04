@@ -67,6 +67,14 @@ chmod +x dashboard.sh app/tools/*.sh   # only needed if unpacking lost the permi
 ./dashboard.sh start
 ```
 
+`configure` sets up the reader step by step: answer `y` to enable it, then
+choose the port, baud rate, and separator, and paste one line exactly as your
+device sends it. If that line has a different number of values than the
+reader's fields, `configure` offers to create matching generic fields (`CH1` …
+`CHn`) that you can rename later in `config/readers.yaml`. Answering `n` saves
+the file with the reader disabled and prints what to edit by hand; nothing is
+acquired until a reader is enabled.
+
 Windows PowerShell:
 
 ```powershell
@@ -304,7 +312,9 @@ lab-dashboard/
 │
 ├── examples/                COPY FROM   never loaded by the system
 │   ├── README.md                 what each example shows
-│   ├── readers.starter.yaml      default setup; freshinstall resets config/ to it
+│   ├── readers.starter.yaml      one disabled reader; freshinstall resets config/ to it
+│   ├── complete-example.yaml     the fully explained example from README.md
+│   ├── rtd-8-values.yaml
 │   ├── current-sensor-tab-11-values.yaml
 │   ├── scale.yaml
 │   ├── two-devices-two-dashboards.yaml

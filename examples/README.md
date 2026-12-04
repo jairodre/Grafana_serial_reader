@@ -16,7 +16,8 @@ cp examples/current-sensor-tab-11-values.yaml config/readers.yaml
 | File | What it shows |
 |---|---|
 | `complete-example.yaml` | The example explained in the main `README.md`: two devices, a tab separator, several graphs with `title`, `plot: false`, `skip: true`, and two dashboards. Start here to learn the settings. |
-| `readers.starter.yaml` | The default setup (one RTD reader enabled, scale and OPC4 disabled). `freshinstall` resets `config/readers.yaml` to this file. |
+| `readers.starter.yaml` | The default setup: one generic reader `device1` with four fields, disabled until you run `configure` or edit it. `freshinstall` resets `config/readers.yaml` to this file. |
+| `rtd-8-values.yaml` | The RTD board: 8 comma-separated values (ADC count, ratio, resistance, temperatures, fault code) in one graph. |
 | `current-sensor-tab-11-values.yaml` | One device, 11 tab-separated values grouped into three graphs with `title`; two unused columns ignored with `skip: true`. |
 | `scale.yaml` | A 9600-baud scale, CSV files only, the raw value kept out of Grafana with `plot: false`, on its own `Scale` dashboard. |
 | `two-devices-two-dashboards.yaml` | Two devices on two ports, each on its own Grafana dashboard via `dashboard:`. |

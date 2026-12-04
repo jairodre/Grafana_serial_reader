@@ -15,7 +15,8 @@ data/root/*
 !data/root/.gitkeep
 data.sd-before-external/
 
-# Dashboards generated for extra `dashboard:` names (serial-overview.json stays tracked)
+# Dashboards generated from config/readers.yaml by the launcher (your own JSON files stay tracked)
+app/grafana/dashboards/serial-overview.json
 app/grafana/dashboards/serial-dashboard-*.json
 
 # Packaged readers and PyInstaller leftovers

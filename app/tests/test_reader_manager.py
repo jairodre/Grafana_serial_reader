@@ -107,7 +107,7 @@ class ReaderManagerTests(unittest.TestCase):
                 manager.load_specs(path, ROOT)
 
     def test_windows_com_port_check_uses_pyserial_port_list(self) -> None:
-        specs = manager.load_specs(ROOT / "config" / "readers.yaml", ROOT)
+        specs = manager.load_specs(APP / "tests" / "fixtures" / "readers.yaml", ROOT)
         windows_spec = replace(specs[0], port="COM5")
         with patch.object(manager.platform, "system", return_value="Windows"), patch.object(
             manager, "available_windows_serial_ports", return_value={"COM5"}
@@ -191,8 +191,7 @@ class ReaderManagerTests(unittest.TestCase):
                 [(p["type"], p["title"]) for p in panels],
                 [("row", "currents (/dev/ttyACM0)"),
                  ("timeseries", "Line 2"), ("stat", "Line 2 - latest"),
-                 ("timeseries", "Temp"), ("stat", "Temp - latest"),
-                 ("row", "All stored channels of these readers (includes old or renamed ones)")],
+                 ("timeseries", "Temp"), ("stat", "Temp - latest")],
             )
             for graph, latest in ((panels[1], panels[2]), (panels[3], panels[4])):
                 self.assertEqual(graph["gridPos"]["y"], latest["gridPos"]["y"])
@@ -240,9 +239,20 @@ class ReaderManagerTests(unittest.TestCase):
                 [p["title"] for p in current["panels"] if p["type"] == "row"][:2],
                 ["current (/dev/ttyACM0)", "power (/dev/ttyACM1)"],
             )
-            all_query = current["panels"][-1]["panels"][0]["targets"][0]["query"]
-            self.assertIn('r.setup == "current_setup" or r.setup == "power_setup"', all_query)
-            self.assertNotIn("scale_setup", all_query)
+            # Only one section (row) per reader; every graph sits under its reader's row.
+            rows = [p for p in current["panels"] if p["type"] == "row"]
+            self.assertEqual([row["title"] for row in rows],
+                             ["current (/dev/ttyACM0)", "power (/dev/ttyACM1)"])
+            section = None
+            for panel in sorted(current["panels"], key=lambda p: (p["gridPos"]["y"], p["gridPos"]["x"])):
+                if panel["type"] == "row":
+                    section = panel["title"]
+                    self.assertFalse(panel["collapsed"])
+                else:
+                    self.assertIsNotNone(section)
+                    query = panel["targets"][0]["query"]
+                    expected = "current_setup" if section.startswith("current") else "power_setup"
+                    self.assertIn(f'r.setup == "{expected}"', query)
 
             out = Path(temp) / "dashboards"
             out.mkdir()
@@ -296,9 +306,64 @@ class ReaderManagerTests(unittest.TestCase):
         self.assertIn("readers.starter.yaml", [path.name for path in examples])
         for path in examples:
             with self.subTest(example=path.name):
-                specs = manager.load_specs(path, ROOT)
-                self.assertTrue(specs)
-                self.assertTrue(manager.build_dashboards(path))
+                specs = manager.load_specs(path, ROOT, allow_none_enabled=True)
+                if path.name == "readers.starter.yaml":
+                    self.assertEqual(specs, [])
+                    self.assertEqual(manager.build_dashboards(path), {})
+                else:
+                    self.assertTrue(specs)
+                    self.assertTrue(manager.build_dashboards(path))
+
+    def configure_with(self, answers: list[str], ports: list[str] | None = None) -> tuple[dict, str]:
+        """Run configure on a copy of the starter with scripted answers; return (yaml, output)."""
+        import io
+        from contextlib import redirect_stdout
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "config" / "readers.yaml"
+            path.parent.mkdir()
+            path.write_text((ROOT / "examples" / "readers.starter.yaml").read_text(encoding="utf-8"))
+            output = io.StringIO()
+            with patch("builtins.input", side_effect=answers), redirect_stdout(output):
+                manager.configure(path, ports or [])
+            return yaml.safe_load(path.read_text(encoding="utf-8")), output.getvalue()
+
+    def test_configure_no_reader_saves_disabled_and_warns(self) -> None:
+        data, output = self.configure_with(["n"])
+        self.assertFalse(data["readers"]["device1"]["enabled"])
+        self.assertIn("WARNING: no reader is enabled", output)
+        self.assertIn("one field per value", output)
+
+    def test_configure_new_separator_rewrites_sample_line(self) -> None:
+        # enable, port, baud, separator=tab, keep fields, outputs, csv rot, root rot, basename
+        data, output = self.configure_with(["y", "", "", "tab", "", "", "", "", ""])
+        reader_config = data["readers"]["device1"]
+        self.assertEqual(reader_config["delimiter"], "tab")
+        self.assertEqual(reader_config["sample_line"], "1.0\t2.0\t3.0\t4.0")
+        self.assertIn("Saved and validated", output)
+
+    def test_configure_pasted_line_creates_generic_fields(self) -> None:
+        data, output = self.configure_with(
+            ["y", "2", "9600", "tab", "1.0\t2.5\t3\t4\t5\t6.25", "", "", "", "", ""],
+            ports=["/dev/ttyACM0", "/dev/ttyUSB0"],
+        )
+        reader_config = data["readers"]["device1"]
+        self.assertEqual(reader_config["port"], "/dev/ttyUSB0")
+        self.assertEqual(reader_config["baudrate"], 9600)
+        fields = reader_config["sensors"]["Sensor1"]["fields"]
+        self.assertEqual([field["name"] for field in fields], [f"CH{i}" for i in range(1, 7)])
+        self.assertEqual(reader_config["sensors"]["Sensor1"]["channels"], 6)
+        self.assertIn("Created fields CH1..CH6", output)
+
+    def test_configure_rejects_line_split_by_wrong_separator(self) -> None:
+        # comma separator kept; a tab line is refused, then a matching comma line is accepted
+        data, output = self.configure_with(["y", "", "", "", "1\t2\t3\t4", "5,6,7,8", "", "", "", ""])
+        self.assertIn("Not every value is a number", output)
+        self.assertEqual(data["readers"]["device1"]["sample_line"], "5,6,7,8")
+
+    def test_validate_without_enabled_reader_explains_what_to_do(self) -> None:
+        with self.assertRaisesRegex(ValueError, "No reader is enabled.*configure"):
+            manager.load_specs(ROOT / "examples" / "readers.starter.yaml", ROOT)
 
     def test_sensor_title_must_be_text(self) -> None:
         layout = {**reader("COM9"), "sensors": {"S": {"enabled": True, "title": "", "fields": [{"name": "a"}]}}}
