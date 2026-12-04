@@ -879,6 +879,8 @@ DEFAULT_DASHBOARD_UID = "serial-sensor-overview"
 DEFAULT_DASHBOARD_FILE = "serial-overview.json"
 GENERATED_MARKER = "Generated from config/readers.yaml"
 DATASOURCE = {"type": "influxdb", "uid": "influxdb-main"}
+# Grafana's built-in "-- Dashboard --" source: a panel reuses another panel's query result.
+DASHBOARD_SOURCE = {"type": "datasource", "uid": "-- Dashboard --"}
 GRAFANA_UNITS = {
     "a": "amp", "ma": "mamp", "v": "volt", "mv": "mvolt", "w": "watt", "kw": "kwatt",
     "c": "celsius", "°c": "celsius", "f": "fahrenheit", "ohm": "ohm", "hz": "hertz",
@@ -981,24 +983,33 @@ def dashboard_groups(path: Path) -> list[dict[str, Any]]:
     return readers
 
 
-def group_query(reader: dict[str, Any], group: dict[str, Any], latest: bool) -> str:
-    sensor_filters = " or ".join(
-        f"(r.sensor == {flux_string(sensor)} and contains(value: r.channel, set: ["
-        + ", ".join(flux_string(channel) for channel in channels)
-        + "]))"
-        for sensor, channels in group["sensors"]
-    )
+def channel_filter(group: dict[str, Any]) -> str:
+    """Flux condition for the channels of one graph, written with == and or only.
+
+    Plain tag comparisons let InfluxDB filter inside its storage engine
+    (a pushdown); contains() would load every point of the setup into memory first.
+    """
+    parts = []
+    for sensor, channels in group["sensors"]:
+        channel_test = " or ".join(f"r.channel == {flux_string(channel)}" for channel in channels)
+        if len(channels) > 1:
+            channel_test = f"({channel_test})"
+        parts.append(f"r.sensor == {flux_string(sensor)} and {channel_test}")
+    if len(parts) == 1:
+        return parts[0]
+    return "(" + " or ".join(f"({part})" for part in parts) + ")"
+
+
+def group_query(reader: dict[str, Any], group: dict[str, Any]) -> str:
+    """The query of one graph; its latest-values panel reuses this result."""
     lines = [
         "from(bucket: v.defaultBucket)",
         "  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)",
-        f'  |> filter(fn: (r) => r._measurement == {flux_string(reader["measurement"])} and r._field == "value")',
-        f'  |> filter(fn: (r) => r.setup == {flux_string(reader["setup"])})',
-        f"  |> filter(fn: (r) => {sensor_filters})",
+        f'  |> filter(fn: (r) => r._measurement == {flux_string(reader["measurement"])} and r._field == "value"',
+        f'      and r.setup == {flux_string(reader["setup"])}',
+        f"      and {channel_filter(group)})",
+        "  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)",
     ]
-    if latest:
-        lines.append("  |> last()")
-    else:
-        lines.append("  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)")
     if group.get("scale"):
         # Power is stored in W; convert to the unit set in readers.yaml for display only.
         expression = "r._value"
@@ -1046,10 +1057,11 @@ def build_dashboard(title: str, readers: list[dict[str, Any]]) -> dict[str, Any]
             defaults: dict[str, Any] = {"displayName": display_name}
             if unit:
                 defaults["unit"] = unit
+            graph_id = new_id()
             panels.append(
                 {
                     "type": "timeseries",
-                    "id": new_id(),
+                    "id": graph_id,
                     "title": group["title"],
                     "datasource": DATASOURCE,
                     "gridPos": {"h": 9, "w": 18, "x": 0, "y": y},
@@ -1067,7 +1079,7 @@ def build_dashboard(title: str, readers: list[dict[str, Any]]) -> dict[str, Any]
                         "tooltip": {"mode": "multi", "sort": "none"},
                     },
                     "targets": [{"datasource": DATASOURCE, "refId": "A",
-                                 "query": group_query(reader, group, latest=False)}],
+                                 "query": group_query(reader, group)}],
                 }
             )
             panels.append(
@@ -1075,7 +1087,8 @@ def build_dashboard(title: str, readers: list[dict[str, Any]]) -> dict[str, Any]
                     "type": "stat",
                     "id": new_id(),
                     "title": f"{group['title']} - latest",
-                    "datasource": DATASOURCE,
+                    # No query of its own: the last value of the graph beside it.
+                    "datasource": DASHBOARD_SOURCE,
                     "gridPos": {"h": 9, "w": 6, "x": 18, "y": y},
                     "fieldConfig": {
                         "defaults": {**defaults, "color": {"mode": "fixed", "fixedColor": "text"}},
@@ -1091,8 +1104,7 @@ def build_dashboard(title: str, readers: list[dict[str, Any]]) -> dict[str, Any]
                         "wideLayout": True,
                         "showPercentChange": False,
                     },
-                    "targets": [{"datasource": DATASOURCE, "refId": "A",
-                                 "query": group_query(reader, group, latest=True)}],
+                    "targets": [{"datasource": DASHBOARD_SOURCE, "refId": "A", "panelId": graph_id}],
                 }
             )
             y += 9

@@ -203,10 +203,15 @@ class ReaderManagerTests(unittest.TestCase):
             self.assertEqual(panels[1]["fieldConfig"]["defaults"]["unit"], "amp")
             line2 = panels[1]["targets"][0]["query"]
             self.assertIn('r.setup == "current_setup"', line2)
-            self.assertIn('(r.sensor == "L2T" and contains(value: r.channel, set: ["L2 Total"]))', line2)
-            self.assertIn("|> last()", panels[2]["targets"][0]["query"])
+            self.assertIn('(r.sensor == "L2T" and r.channel == "L2 Total")', line2)
+            self.assertNotIn("contains(", line2)  # contains() would block the storage pushdown
+            for graph, latest in ((panels[1], panels[2]), (panels[3], panels[4])):
+                # The latest panel has no query of its own: it reuses the graph's result.
+                self.assertEqual(latest["datasource"], {"type": "datasource", "uid": "-- Dashboard --"})
+                self.assertEqual(latest["targets"], [{"datasource": latest["datasource"],
+                                                      "refId": "A", "panelId": graph["id"]}])
             temp_query = panels[3]["targets"][0]["query"]
-            self.assertIn('set: ["T \\"rack\\""]', temp_query)
+            self.assertIn('r.channel == "T \\"rack\\""', temp_query)
             self.assertNotIn("hidden", temp_query)
             self.assertNotIn("spare", temp_query)
             self.assertEqual(board["uid"], "serial-sensor-overview")
@@ -248,7 +253,7 @@ class ReaderManagerTests(unittest.TestCase):
                 if panel["type"] == "row":
                     section = panel["title"]
                     self.assertFalse(panel["collapsed"])
-                else:
+                elif panel["type"] == "timeseries":
                     self.assertIsNotNone(section)
                     query = panel["targets"][0]["query"]
                     expected = "current_setup" if section.startswith("current") else "power_setup"
@@ -397,6 +402,24 @@ class ReaderManagerTests(unittest.TestCase):
             self.assertEqual(graph["fieldConfig"]["defaults"]["unit"], "watt")
             self.assertNotIn("map(", graph["targets"][0]["query"])
 
+    def test_graph_query_uses_pushdown_filters(self) -> None:
+        reader = {"measurement": "arduino_data", "setup": "ch552"}
+        one = {"sensors": [("L2", ["U1", "U2", "U3"])]}
+        self.assertEqual(
+            manager.group_query(reader, one),
+            "from(bucket: v.defaultBucket)\n"
+            "  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n"
+            '  |> filter(fn: (r) => r._measurement == "arduino_data" and r._field == "value"\n'
+            '      and r.setup == "ch552"\n'
+            '      and r.sensor == "L2" and (r.channel == "U1" or r.channel == "U2" or r.channel == "U3"))\n'
+            "  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)\n"
+            '  |> yield(name: "series")',
+        )
+        two = {"sensors": [("L2", ["U1"]), ("L2_Total", ["Total"])]}
+        self.assertIn('and ((r.sensor == "L2" and r.channel == "U1") or '
+                      '(r.sensor == "L2_Total" and r.channel == "Total")))',
+                      manager.group_query(reader, two))
+
     def test_power_meter_unit_converts_in_grafana_only(self) -> None:
         sensors = {"Laser1": {"enabled": True, "title": "Laser 1",
                               "fields": [{"name": "Power_out", "unit": "uW"},
@@ -410,10 +433,11 @@ class ReaderManagerTests(unittest.TestCase):
             for kind in ("timeseries", "stat"):
                 panel = next(p for p in board["panels"] if p["type"] == kind)
                 self.assertEqual(panel["fieldConfig"]["defaults"]["unit"], "suffix: µW")
-                query = panel["targets"][0]["query"]
-                self.assertIn('r.sensor == "Laser1" and r.channel == "Power_out" '
-                              "then r._value * 1000000.0 else r._value", query)
-                self.assertLess(query.index("map("), query.index("yield("))
+            query = next(p for p in board["panels"] if p["type"] == "timeseries")["targets"][0]["query"]
+            self.assertIn('r.sensor == "Laser1" and r.channel == "Power_out" '
+                          "then r._value * 1000000.0 else r._value", query)
+            self.assertLess(query.index("aggregateWindow("), query.index("map("))
+            self.assertLess(query.index("map("), query.index("yield("))
             sensors["Laser1"]["fields"][0]["unit"] = "dBm"
             path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "power unit must be one of"):

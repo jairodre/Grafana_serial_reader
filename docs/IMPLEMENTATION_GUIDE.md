@@ -1246,15 +1246,24 @@ Each graph asks only for the channels currently listed in `readers.yaml`:
 ```flux
 from(bucket: v.defaultBucket)
   |> range(start: v.timeRangeStart, stop: v.timeRangeStop)
-  |> filter(fn: (r) => r._measurement == "arduino_data" and r._field == "value")
-  |> filter(fn: (r) => r.setup == "currentsensor_setup")
-  |> filter(fn: (r) => (r.sensor == "L2" and contains(value: r.channel, set: ["L2 U1", "L2 U2", "L2 U3"])) or (r.sensor == "L2T" and contains(value: r.channel, set: ["L2 Total"])))
+  |> filter(fn: (r) => r._measurement == "arduino_data" and r._field == "value"
+      and r.setup == "currentsensor_setup"
+      and ((r.sensor == "L2" and (r.channel == "L2 U1" or r.channel == "L2 U2" or r.channel == "L2 U3")) or (r.sensor == "L2T" and r.channel == "L2 Total")))
   |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)
   |> yield(name: "series")
 ```
 
-The latest-values panel uses the same filters with `|> last()` instead of
-`aggregateWindow`. Because channels are listed explicitly, renamed, removed, or
+The filter uses only `==`, `and`, and `or` on tags, so InfluxDB applies it in
+its storage engine (a pushdown) and only the selected series are read;
+`contains()` would load every point of the setup into memory first, which made
+long time ranges slow on a Raspberry Pi. `aggregateWindow` right after the
+filter is pushed down too.
+
+The latest-values panel has no query of its own: it uses Grafana's
+`-- Dashboard --` datasource with `panelId` set to the graph beside it, and
+shows the last non-null value of each series of that result (the last window of
+`aggregateWindow(fn: last)` holds the most recent reading). Each graph therefore
+costs one InfluxDB query per refresh. Because channels are listed explicitly, renamed, removed, or
 regrouped channels leave the graphs as soon as the dashboard is regenerated.
 Their old data stays in InfluxDB until retention removes it; to look at it,
 use Grafana **Explore** with the InfluxDB datasource.
@@ -2288,14 +2297,14 @@ from `readers.yaml`):
 ```flux
 from(bucket: v.defaultBucket)
   |> range(start: v.timeRangeStart, stop: v.timeRangeStop)
-  |> filter(fn: (r) => r._measurement == "arduino_data" and r._field == "value")
-  |> filter(fn: (r) => r.setup == "rtd_setup")
-  |> filter(fn: (r) => (r.sensor == "RTD1" and contains(value: r.channel, set: ["raw", "ratio"])))
+  |> filter(fn: (r) => r._measurement == "arduino_data" and r._field == "value"
+      and r.setup == "rtd_setup"
+      and r.sensor == "RTD1" and (r.channel == "raw" or r.channel == "ratio"))
   |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)
   |> yield(name: "series")
 ```
 
-`v.defaultBucket` comes from the provisioned datasource; it avoids hard-coding `sensors` in every panel. `v.timeRangeStart`/`v.timeRangeStop` are the dashboard time picker. The measurement, setup, sensor, and channel names are written into the query by the generator, so each graph shows exactly the channels currently in `readers.yaml`. `_field == "value"` selects the numeric field used by all reader channels. The latest-values panel next to each graph ends with `|> last()` instead.
+`v.defaultBucket` comes from the provisioned datasource; it avoids hard-coding `sensors` in every panel. `v.timeRangeStart`/`v.timeRangeStop` are the dashboard time picker. The measurement, setup, sensor, and channel names are written into the query by the generator, so each graph shows exactly the channels currently in `readers.yaml`. `_field == "value"` selects the numeric field used by all reader channels. Only tag comparisons (`==`, `and`, `or`) are used, so the filter runs in InfluxDB's storage engine. The latest-values panel next to each graph runs no query: it reuses the graph's result through the `-- Dashboard --` datasource.
 
 `aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)` adapts the display resolution to the visible time range. It returns the last acquired value in each display window, preserves trends without asking Grafana to draw every high-rate raw point, and does not create artificial empty records. `yield(name: "series")` explicitly returns the final table to Grafana.
 
