@@ -1,0 +1,79 @@
+# Guards: switch a netBooter outlet off when a value stays too high, and send messages.
+#   actions:  what can be done (defined once, at the top level)
+#   guards:   when to do it (under the sensor whose value is watched)
+# Passwords and webhook URLs are never written here: password_env/url_env name the
+# line of .env that holds them. Store each with ./dashboard.sh secret NAME, e.g.
+#   ./dashboard.sh secret PDU_PASSWORD
+#   ./dashboard.sh secret NOTIFY_URL
+# Start with dry_run: true (nothing is switched; logs and messages say WOULD),
+# check with ./dashboard.sh selftest (reads the outlet states, switches nothing),
+# then remove dry_run and run ./dashboard.sh resetscripts.
+# To use: cp examples/guards-and-actions.yaml config/readers.yaml, set `port:`/`host:`,
+# then ./dashboard.sh validate, ./dashboard.sh selftest, ./dashboard.sh resetscripts
+
+actions:
+  rack_outlet5_off:
+    type: netbooter              # Synaccess netBooter NP-05B: switch an outlet off, read outlet states
+    host: 192.168.1.100
+    user: admin
+    password_env: PDU_PASSWORD
+    outlet: 5
+    notify:                      # optional: this action's own messages
+      url_env: NOTIFY_URL        # a webhook URL (Slack, Teams, ...), kept in .env
+      message: "Rack outlet 5 OFF: {reason} ({result})"
+      message_on_again: "Rack outlet 5 was turned back on ({sensor}: {value} {unit})"
+      message_normal: "{sensor} back to normal: {value} {unit}"
+
+  l3_power_warning:              # message only: switches nothing
+    type: notify
+    url_env: NOTIFY_URL
+    message: "L3 power rising: {value} {unit} (limit {limit} {unit})"
+
+defaults:
+  delimiter: auto
+  baudrate: 115200
+  outputs: [csv, root]
+
+readers:
+  ch552:
+    enabled: true
+    port: /dev/ttyACM2
+    setup: ch552
+    output_basename: ch552
+    sample_line: "1.184\t1.176\t1.208\t3.568"
+    sensors:
+      L2:
+        enabled: true
+        title: L2 U1, U2, U3
+        fields:
+          - {name: U1}
+          - {name: U2}
+          - {name: U3}
+      L2_Total:
+        enabled: true
+        title: L2 Total
+        fields:
+          - {name: Total, unit: A}
+        guards:
+          - {field: Total, above: 4.0, for_seconds: 5, do: [rack_outlet5_off], dry_run: true}
+
+  l3power:
+    enabled: true
+    port: auto                   # the only Thorlabs meter connected, or its serial number
+    setup: l3power
+    output_basename: l3power
+    pm1xx: {sample_rate_hz: 10}
+    sensors:
+      L3_Power:
+        enabled: true
+        title: L3 power
+        fields:
+          - {name: power, unit: W}
+        guards:
+          - field: power
+            above: 1.5           # in the field's unit (W here)
+            clear_below: 1.4     # optional: normal again only at 1.4 W or less
+            for_seconds: 5
+            do: [rack_outlet5_off]
+            dry_run: true
+          - {field: power, above: 1.3, for_seconds: 10, do: [l3_power_warning]}

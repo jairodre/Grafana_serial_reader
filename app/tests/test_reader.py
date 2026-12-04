@@ -279,6 +279,9 @@ class FakeInflux:
     def write(self, timestamp: datetime, values: object) -> None:
         self.rows.append((timestamp, tuple(values)))
 
+    def write_event(self, timestamp: datetime, guard: str, event: str, text: str, value: float) -> None:
+        self.events = getattr(self, "events", []) + [(guard, event, text)]
+
     def close(self) -> None:
         pass
 
@@ -334,6 +337,51 @@ class PowerMeterReaderTests(unittest.TestCase):
         self.config.write_text(METER_YAML.replace("unit: W", "unit: kW"), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "power unit must be one of W, mW, uW, nW, pW"):
             reader.load_layout(self.config, "laser")
+
+    def test_guard_switches_outlet_and_records_events(self) -> None:
+        import io
+        import threading
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from test_actions import FakeDevices, actions
+
+        actions.SWITCH_SETTLE_SECONDS = 0
+        devices = FakeDevices()
+        self.addCleanup(devices.close)
+        (self.dir / ".env").write_text(f"PDU_PASSWORD=pw\nNOTIFY_URL=http://127.0.0.1:{devices.port}/hook\n")
+        config = METER_YAML.replace("unit: W", "unit: mW").replace(
+            "          - {name: temperature, unit: C, plot: false}\n",
+            "          - {name: temperature, unit: C, plot: false}\n"
+            "        guards:\n"
+            "          - {field: power, above: 400, for_seconds: 0, do: [rack]}\n")
+        config = (
+            "actions:\n"
+            "  rack:\n"
+            f"    type: netbooter\n    host: 127.0.0.1:{devices.port}\n    user: admin\n"
+            "    password_env: PDU_PASSWORD\n    outlet: 5\n"
+            "    notify: {url_env: NOTIFY_URL, message: \"{reason}: {result}\"}\n" + config
+        )
+        self.config.write_text(config, encoding="utf-8")
+        influx = FakeInflux()
+        stopper = threading.Timer(1.0, lambda: (self.dir / "stop").touch())
+        output = io.StringIO()
+        with patch.dict("os.environ", {"INFLUX_TOKEN": "t", "INFLUX_ORG": "o", "INFLUX_BUCKET": "b"}), \
+                patch.object(reader, "InfluxSink", lambda **kw: influx), redirect_stdout(output):
+            stopper.start()
+            self.assertEqual(reader.run_reader(self.args("--simulate-meter", "--project-root", str(self.dir))), 0)
+        log = output.getvalue()
+        self.assertIn("Guard:       PM103.power above 400 mW for 0 s -> rack", log)
+        self.assertEqual(devices.bits, "01111")
+        # The simulated meter reads about 0.5 W = 500 mW, so the limit in mW is crossed.
+        self.assertRegex(devices.texts()[0], r"^PM103.power above 400 mW for 0 s \(now 4\d\d|5\d\d")
+        self.assertIn("rack: outlet 5 OFF (confirmed)", devices.texts()[0])
+        events = (self.dir / "data" / "csv" / "laser_guard_events.csv").read_text().splitlines()
+        self.assertEqual(events[0], "time_utc,guard,event,value,unit,text")
+        self.assertIn(",PM103.power above 400,trip,", events[1])
+        self.assertEqual(influx.events[0][:2], ("PM103.power above 400", "trip"))
+        self.assertIn("[GUARD] PM103.power above 400 mW", log)
 
     def test_self_test_writes_metadata_file(self) -> None:
         args = reader.build_parser().parse_args(

@@ -356,6 +356,61 @@ Org=$INFLUX_ORG  Default bucket=$INFLUX_BUCKET  Initial retention=$INFLUX_RETENT
 Token location: $ENV_FILE (INFLUX_TOKEN); Grafana receives it automatically.
 Reader configuration: $READERS_CONFIG
 EOF
+    action_secrets_status
+}
+
+# Names given by password_env:/url_env: in readers.yaml (guard actions).
+action_secret_names() {
+    [[ -f "$READERS_CONFIG" ]] || return 0
+    grep -v '^[[:space:]]*#' "$READERS_CONFIG" \
+        | grep -oE '(password_env|url_env):[[:space:]]*["'"'"']?[A-Za-z_][A-Za-z0-9_]*' \
+        | sed -E 's/^[a-z_]+:[[:space:]]*["'"'"']?//' | sort -u
+}
+
+action_secrets_status() {
+    local names; names="$(action_secret_names)"
+    [[ -n "$names" ]] || return 0
+    echo "Action secrets in .env (values not shown):"
+    local name
+    for name in $names; do
+        if grep -q "^$name=." "$ENV_FILE"; then echo "  $name: set"
+        else echo "  $name: NOT SET (run '$0 secret $name')"; fi
+    done
+}
+
+RESERVED_ENV_NAMES="INFLUX_IMAGE GRAFANA_IMAGE INFLUX_USERNAME INFLUX_PASSWORD INFLUX_ORG INFLUX_BUCKET INFLUX_RETENTION INFLUX_TOKEN INFLUX_URL GRAFANA_USER GRAFANA_PASSWORD"
+
+# Store a password or URL for a guard action in .env without showing it.
+set_secret() {
+    local name="${1:-}"
+    [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || \
+        die "Usage: $0 secret NAME   (the name given in password_env: or url_env:, such as PDU_PASSWORD)"
+    local reserved
+    for reserved in $RESERVED_ENV_NAMES; do
+        [[ "$name" == "$reserved" ]] && die "$name is managed by the launcher; choose another name."
+    done
+    init_env
+    local value="" again=""
+    if [[ -t 0 ]]; then
+        read -rs -p "Value for $name (not shown): " value; echo
+        read -rs -p "Again: " again; echo
+        [[ "$value" == "$again" ]] || die "The two entries differ; nothing was changed."
+    else
+        IFS= read -r value || true   # piped, e.g. from a password manager
+    fi
+    [[ -n "$value" ]] || die "Empty value; nothing was changed."
+    local line="$name=$value" special=$' \t$"#\\`'
+    if [[ "$value" == *"'"* ]]; then
+        [[ "$value" == "'"* || "$value" == *["$special"]* ]] && \
+            die "This value mixes ' with spaces or \$ \" # \\ \` characters, which .env cannot store safely; nothing was changed."
+    elif [[ "$value" == *["$special"]* ]]; then
+        line="$name='$value'"   # single quotes: Docker Compose takes the value literally
+    fi
+    local temporary="$ENV_FILE.tmp.$$"
+    ( umask 077; grep -v "^$name=" "$ENV_FILE" > "$temporary" || true; printf '%s\n' "$line" >> "$temporary" )
+    mv "$temporary" "$ENV_FILE"
+    chmod 600 "$ENV_FILE" 2>/dev/null || true
+    echo "Saved $name in .env. Check it with '$0 selftest', then apply it with '$0 resetscripts'."
 }
 
 self_test() {
@@ -489,7 +544,7 @@ EOF
 
 help_text() {
     cat <<EOF
-Usage: $0 {init|configure|validate|startservices|start|stop|restartall|resetscripts|logs|alllogs|status|credentials|retention|selftest|wipedatabase|freshinstall}
+Usage: $0 {init|configure|validate|startservices|start|stop|restartall|resetscripts|logs|alllogs|status|credentials|secret NAME|retention|selftest|wipedatabase|freshinstall}
   init          generate InfluxDB/Grafana credentials in .env
   configure     set up the reader step by step: port, baud rate, separator, a pasted
                 device line (creates matching fields), and saved file types
@@ -502,9 +557,11 @@ Usage: $0 {init|configure|validate|startservices|start|stop|restartall|resetscri
   logs          follow all reader logs
   alllogs       follow reader, InfluxDB, and Grafana logs
   status        show databases and every reader instance
-  credentials   show URLs, usernames, passwords, and token location
+  credentials   show URLs, usernames, passwords, token location, and which action secrets are set
+  secret NAME   store a password or URL for a guard action in .env (asked without showing it)
   retention     apply INFLUX_RETENTION from .env to the existing default bucket
-  selftest      test every enabled sensor configuration and CSV/ROOT writing
+  selftest      test every enabled sensor configuration, CSV/ROOT writing, and guard actions
+                (actions are only checked: nothing is switched and no message is sent)
   wipedatabase  delete InfluxDB/Grafana volumes only; preserve .env, readers.yaml, and data/
   freshinstall  remove all runtime/configuration state but preserve data/csv and data/root
 EOF
@@ -523,6 +580,7 @@ case "${1:-help}" in
     alllogs) all_logs ;;
     status) status ;;
     credentials) credentials ;;
+    secret) set_secret "${2:-}" ;;
     retention) apply_retention ;;
     selftest) self_test ;;
     wipedatabase) wipe_database ;;

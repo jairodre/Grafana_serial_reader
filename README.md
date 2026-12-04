@@ -378,6 +378,118 @@ dashboards:
   uses. A layout mistake never stops acquisition: on `start` or `resetscripts`
   the launcher warns and keeps the previous dashboards.
 
+### Guards: act when a value stays too high (or too low)
+
+A **guard** watches one value of a sensor and runs **actions** when that value
+stays past a limit, for example switching a netBooter outlet off when the L3
+power stays above 1.5 W for 5 seconds. Actions are defined once at the top
+level; guards go under the sensor they watch and only watch that sensor.
+
+```yaml
+actions:                                   # top level, like dashboards: and readers:
+  rack_outlet5_off:
+    type: netbooter
+    host: 192.168.1.100
+    user: admin
+    password_env: PDU_PASSWORD             # the .env line with the password (never here)
+    outlet: 5
+    notify:                                # optional: this action's own messages
+      url_env: NOTIFY_URL
+      message: "Rack outlet 5 OFF: {reason} ({result})"
+      message_on_again: "Rack outlet 5 was turned back on"
+      message_normal: "{sensor} back to normal: {value} {unit}"
+
+readers:
+  l3power:
+    ...
+    sensors:
+      L3_Power:
+        ...
+        fields:
+          - {name: power, unit: W}
+        guards:
+          - {field: power, above: 1.5, for_seconds: 5, do: [rack_outlet5_off], dry_run: true}
+```
+
+**Action types** (`type:`); each takes its own settings:
+
+| `type` | For | Settings | Knows the device is really off |
+|---|---|---|---|
+| `netbooter` | Synaccess netBooter NP-05B outlets (`cmd.cgi`, `$A3`/`$A5`) | `host`, `user`, `password_env`, `outlet` | yes: reads the outlet states |
+| `http` | anything with a URL: relay boards, other PDUs | `url` or `url_env`, `method` (default GET), `body`, `user`, `password_env` | no, only that the request succeeded (HTTP 2xx) |
+| `command` | anything you can script: `run: [python, scripts/relay_off.py, "1"]` | `run`, `timeout_seconds` (default 10) | no, only that the program exited with 0 |
+| `notify` | a message only, switches nothing | `url`/`url_env`, `message`, `message_normal`, `method`, `body` | — |
+
+Every action except `notify` can have a `notify:` block with its own messages:
+`message` (each time the action runs), `message_on_again` (the outlet was
+switched back on while the guard is tripped; `netbooter` only) and
+`message_normal` (the guard's value is back to normal). A message is sent as
+`{"text": "..."}` (accepted by Slack, Teams, and similar webhooks); set
+`body:` for another format, e.g. `body: "{message}"` for plain text, and
+`method: GET` with `{message}` in the URL for services that take it there.
+Placeholders: `{reason}` (what happened, e.g. "L3_Power.power above 1.5 W for
+5 s (now 1.62 W)"), `{result}` (what the actions did), `{value}`, `{unit}`,
+`{limit}`, `{direction}` (above/below), `{sensor}`, `{field}`, `{reader}`,
+`{for_seconds}`, `{time}`, `{action}`.
+
+**Guard settings:**
+
+| Setting | Meaning |
+|---|---|
+| `field` | the value to watch; may be left out when the sensor has one field |
+| `above` / `below` | the limit, in the field's unit (with `unit: mW` the limit is in mW) |
+| `for_seconds` | every reading must stay past the limit this long; one normal reading restarts the count, so a single spike or `err` line never trips it (default 0) |
+| `clear_below` / `clear_above` | optional: "normal" only below/above this level (default: the limit), so a value hovering at the limit does not trip again and again |
+| `do` | the actions to run, by name: `[rack_outlet5_off]`, or several |
+| `dry_run: true` | test: nothing is switched; the log, events, and messages say "WOULD switch" |
+
+**What a guard does**, always the same way:
+
+1. The value stays past the limit for `for_seconds`: the actions run **once**
+   and their messages are sent.
+2. While it stays past the limit, nothing is repeated. A `netbooter` action
+   reads the outlet every 10 s: if the outlet is switched on again while the
+   value is still past the limit, `message_on_again` is sent and the outlet is
+   switched off again after `for_seconds`.
+3. Once the value has been normal for `for_seconds`, the guard is armed again
+   (`message_normal`), and the next time the value goes past the limit it trips
+   again.
+
+A guard **never switches anything on**; that is always done by hand. Actions
+run in the background, so a slow or unreachable device never delays the
+readings or the files; a failed action is tried 3 times, reported in the log
+and in `{result}`, and tried again at most once a minute.
+
+**Passwords and webhook URLs** stay in `.env`, never in `readers.yaml` (which
+is shared through git). `password_env:` / `url_env:` name the `.env` line, and
+you choose the name:
+
+```bash
+./dashboard.sh validate              # names every .env line that is still missing
+./dashboard.sh secret PDU_PASSWORD   # asks for the value without showing it, saves it in .env
+./dashboard.sh selftest              # checks each action: switches nothing, sends nothing
+./dashboard.sh credentials           # lists which action secrets are set (names only)
+```
+
+**Setting one up:** add the action and the guard with `dry_run: true`; run
+`validate`, `secret` for each name it asks for, `selftest`, and
+`resetscripts`. Lower the limit for a moment to see a "WOULD switch" line in
+`./dashboard.sh logs`, put it back, then remove `dry_run` and run
+`resetscripts` again.
+
+**Where events show up:** `[GUARD]` lines in `./dashboard.sh logs`; one line
+per event in `data/csv/<output_basename>_guard_events.csv`; and markers on the
+reader's Grafana dashboard ("Guard events" in the dashboard's annotations).
+
+A complete setup is in `examples/guards-and-actions.yaml`. Your own scripts for
+`command` actions go in `scripts/` (on Linux it is mounted into the reader's
+container, where Python and the reader's packages are available).
+
+> Guards are a software interlock: if the computer, its network, or the reader
+> stops, nothing trips. Keep the hardware protection (fuses, current limits)
+> as the real safety layer. The netBooter's password travels over plain HTTP on
+> the local network; that is how the device works.
+
 ### Applying a change
 
 ```bash
@@ -604,10 +716,11 @@ Linux/Raspberry Pi/macOS commands use `./dashboard.sh`; Windows uses
 | `status` | Show service and reader status |
 | `logs` | Follow reader logs |
 | `alllogs` | Follow reader, InfluxDB, and Grafana logs |
-| `credentials` | Show URLs/logins and token location |
+| `credentials` | Show URLs/logins, token location, and which action secrets are set |
+| `secret NAME` | Store a password or URL for a guard action in `.env` (asked without showing it) |
 | `retention` | Apply `.env` retention to an existing default bucket |
 | `validate` | Check YAML without opening serial ports |
-| `selftest` | Test configured sample parsing and selected CSV/ROOT writers |
+| `selftest` | Test configured sample parsing, selected CSV/ROOT writers, and guard actions (nothing switched or sent) |
 | `wipedatabase` | Delete InfluxDB/Grafana volumes only; preserve `.env`, YAML, CSV, ROOT |
 | `freshinstall` | Remove runtime/config state and reset readers; preserve `data/` |
 
@@ -635,7 +748,11 @@ lab-dashboard/
 │   ├── scale.yaml
 │   ├── two-devices-two-dashboards.yaml
 │   ├── pm103-power-meter.yaml
+│   ├── dashboard-layout.yaml     panels placed with dashboards: layout:
+│   ├── guards-and-actions.yaml   switch a netBooter outlet off when a value is too high
 │   └── env.example               what .env contains
+│
+├── scripts/                 YOURS  programs for guard actions of type: command
 │
 ├── data/                    OUTPUT your CSV and ROOT files
 │   ├── csv/
@@ -645,7 +762,7 @@ lab-dashboard/
 │
 └── app/                     DON'T TOUCH   code and files the system creates
     ├── compose.yaml              InfluxDB + Grafana services
-    ├── reader/                   reader.py, reader_manager.py, pm1xx.py, Dockerfile, requirements
+    ├── reader/                   reader.py, reader_manager.py, pm1xx.py, actions.py, Dockerfile, requirements
     │   └── bin/                  optional packaged macOS/Windows programs
     ├── grafana/
     │   ├── provisioning/         datasource + dashboard-folder registration
@@ -659,7 +776,8 @@ lab-dashboard/
 The rules:
 
 - **Run** `./dashboard.sh` (or `.\dashboard.ps1` on Windows) from the top folder.
-- **Edit** only `config/readers.yaml`.
+- **Edit** only `config/readers.yaml` (and, for guards, `.env` through
+  `./dashboard.sh secret NAME`, plus your own scripts in `scripts/`).
 - **Copy from** `examples/` when setting up a new device.
 - **Results** go to `data/`.
 - **Everything in `app/`** is code or is managed by the launcher.

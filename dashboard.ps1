@@ -1,6 +1,7 @@
 param(
-    [ValidateSet("init", "configure", "validate", "startservices", "start", "stop", "restartall", "resetscripts", "logs", "alllogs", "status", "credentials", "retention", "selftest", "wipedatabase", "freshinstall", "help")]
-    [string]$Command = "help"
+    [ValidateSet("init", "configure", "validate", "startservices", "start", "stop", "restartall", "resetscripts", "logs", "alllogs", "status", "credentials", "secret", "retention", "selftest", "wipedatabase", "freshinstall", "help")]
+    [string]$Command = "help",
+    [string]$Name = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -298,6 +299,61 @@ function Show-Credentials {
     Write-Host "Org=$env:INFLUX_ORG  Default bucket=$env:INFLUX_BUCKET  Initial retention=$env:INFLUX_RETENTION"
     Write-Host "Token location: $EnvFile (INFLUX_TOKEN); Grafana receives it automatically."
     Write-Host "Reader configuration: $ReadersConfig"
+    Show-ActionSecrets
+}
+
+# Names given by password_env:/url_env: in readers.yaml (guard actions).
+function Get-ActionSecretNames {
+    if (!(Test-Path $ReadersConfig)) { return @() }
+    $Names = Get-Content $ReadersConfig | Where-Object { $_ -notmatch '^\s*#' } | ForEach-Object {
+        [regex]::Matches($_, '(?:password_env|url_env):\s*["'']?([A-Za-z_][A-Za-z0-9_]*)') | ForEach-Object { $_.Groups[1].Value }
+    }
+    return @($Names | Sort-Object -Unique)
+}
+
+function Show-ActionSecrets {
+    $Names = Get-ActionSecretNames
+    if ($Names.Count -eq 0) { return }
+    Write-Host "Action secrets in .env (values not shown):"
+    $Lines = Get-Content $EnvFile
+    foreach ($SecretName in $Names) {
+        if ($Lines | Where-Object { $_ -match "^$SecretName=." }) { Write-Host "  ${SecretName}: set" }
+        else { Write-Host "  ${SecretName}: NOT SET (run .\dashboard.ps1 secret $SecretName)" }
+    }
+}
+
+$ReservedEnvNames = @("INFLUX_IMAGE", "GRAFANA_IMAGE", "INFLUX_USERNAME", "INFLUX_PASSWORD", "INFLUX_ORG",
+    "INFLUX_BUCKET", "INFLUX_RETENTION", "INFLUX_TOKEN", "INFLUX_URL", "GRAFANA_USER", "GRAFANA_PASSWORD")
+
+function ConvertFrom-SecureText([Security.SecureString]$Secure) {
+    $Pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Secure)
+    try { return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($Pointer) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($Pointer) }
+}
+
+# Store a password or URL for a guard action in .env without showing it.
+function Set-Secret {
+    if ($Name -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') {
+        throw "Usage: .\dashboard.ps1 secret NAME   (the name given in password_env: or url_env:, such as PDU_PASSWORD)"
+    }
+    if ($ReservedEnvNames -contains $Name) { throw "$Name is managed by the launcher; choose another name." }
+    Initialize-Environment
+    $Value = ConvertFrom-SecureText (Read-Host "Value for $Name (not shown)" -AsSecureString)
+    $Again = ConvertFrom-SecureText (Read-Host "Again" -AsSecureString)
+    if ($Value -cne $Again) { throw "The two entries differ; nothing was changed." }
+    if (!$Value) { throw "Empty value; nothing was changed." }
+    $Special = '[\s$"#\\`]'
+    $Line = "$Name=$Value"
+    if ($Value.Contains("'")) {
+        if ($Value.StartsWith("'") -or $Value -match $Special) {
+            throw "This value mixes ' with spaces or `$ `" # \ `` characters, which .env cannot store safely; nothing was changed."
+        }
+    } elseif ($Value -match $Special) {
+        $Line = "$Name='$Value'"   # single quotes: Docker Compose takes the value literally
+    }
+    $Lines = @(Get-Content $EnvFile | Where-Object { $_ -notmatch "^$Name=" }) + $Line
+    [IO.File]::WriteAllLines($EnvFile, [string[]]$Lines, (New-Object Text.UTF8Encoding $false))
+    Write-Host "Saved $Name in .env. Check it with .\dashboard.ps1 selftest, then apply it with .\dashboard.ps1 resetscripts."
 }
 
 function Invoke-SelfTest {
@@ -433,7 +489,7 @@ Downloaded Grafana/InfluxDB images are kept as a reusable Docker cache.
 
 function Show-Help {
 @"
-Usage: .\dashboard.ps1 init|configure|validate|startservices|start|stop|restartall|resetscripts|logs|alllogs|status|credentials|retention|selftest|wipedatabase|freshinstall
+Usage: .\dashboard.ps1 init|configure|validate|startservices|start|stop|restartall|resetscripts|logs|alllogs|status|credentials|secret NAME|retention|selftest|wipedatabase|freshinstall
   init          generate InfluxDB/Grafana credentials in .env
   configure     set up the reader step by step: COM port, baud rate, separator, a pasted
                 device line (creates matching fields), and saved file types
@@ -446,9 +502,11 @@ Usage: .\dashboard.ps1 init|configure|validate|startservices|start|stop|restarta
   logs          follow all reader logs
   alllogs       follow InfluxDB and Grafana logs
   status        show databases and reader-manager status
-  credentials   show URLs, usernames, passwords, and token location
+  credentials   show URLs, usernames, passwords, token location, and which action secrets are set
+  secret NAME   store a password or URL for a guard action in .env (asked without showing it)
   retention     apply INFLUX_RETENTION from .env to the existing default bucket
-  selftest      test every enabled sensor configuration and CSV/ROOT writing
+  selftest      test every enabled sensor configuration, CSV/ROOT writing, and guard actions
+                (actions are only checked: nothing is switched and no message is sent)
   wipedatabase  delete InfluxDB/Grafana volumes only; preserve .env, readers.yaml, and data
   freshinstall  remove all runtime/configuration state but preserve data\csv and data\root
 "@ | Write-Host
@@ -467,6 +525,7 @@ switch ($Command) {
     "alllogs" { Import-DotEnv; Invoke-Compose logs -f --tail=100 }
     "status" { Show-Status }
     "credentials" { Show-Credentials }
+    "secret" { Set-Secret }
     "retention" { Set-BucketRetention }
     "selftest" { Invoke-SelfTest }
     "wipedatabase" { Clear-Database }

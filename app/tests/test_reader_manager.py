@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import re
 import sys
 import tempfile
 import unittest
@@ -317,8 +318,11 @@ class ReaderManagerTests(unittest.TestCase):
         examples = sorted((ROOT / "examples").glob("*.yaml"))
         self.assertIn("readers.starter.yaml", [path.name for path in examples])
         for path in examples:
-            with self.subTest(example=path.name):
-                specs = manager.load_specs(path, ROOT, allow_none_enabled=True)
+            with self.subTest(example=path.name), tempfile.TemporaryDirectory() as temp:
+                # Examples with actions name .env entries; give them placeholder values.
+                names = set(re.findall(r"(?:password_env|url_env): *([A-Z_][A-Z0-9_]*)", path.read_text()))
+                Path(temp, ".env").write_text("".join(f"{name}=x\n" for name in sorted(names)))
+                specs = manager.load_specs(path, Path(temp), allow_none_enabled=True)
                 if path.name == "readers.starter.yaml":
                     self.assertEqual(specs, [])
                     self.assertEqual(manager.build_dashboards(path), {})
@@ -579,6 +583,120 @@ class ReaderManagerTests(unittest.TestCase):
         self.assertIn("      - [L2 latest, L2_Total latest]\n", text)
         self.assertIn("      - {row: Graphs}\n", text)
         self.assertIn("      - {height: 4, panels: [L2]}\n", text)
+
+    # ---- actions and guards -----------------------------------------------
+
+    def guarded_config(self, host: str = "192.168.1.100") -> dict:
+        readers = {
+            "ch552": {**reader("/dev/ttyACM2", [{"name": "Total", "unit": "A"}]), "setup": "ch552",
+                      "dashboard": "Rack"},
+            "scale": {**reader("/dev/ttyACM0", [{"name": "weight"}]), "dashboard": "Scale"},
+        }
+        readers["ch552"]["sensors"]["Sensor"]["guards"] = [
+            {"field": "Total", "above": 4.0, "for_seconds": 5, "do": ["rack_outlet5_off", "relay1_off"]}]
+        return {
+            "actions": {
+                "rack_outlet5_off": {"type": "netbooter", "host": host, "user": "admin",
+                                     "password_env": "PDU_PASSWORD", "outlet": 5,
+                                     "notify": {"url_env": "NOTIFY_URL", "message": "{reason}: {result}"}},
+                "relay1_off": {"type": "command", "run": ["python", "scripts/relay_off.py", "1"]},
+                "unused": {"type": "notify", "url_env": "OTHER_URL", "message": "x"},
+            },
+            "readers": readers,
+        }
+
+    def test_guards_need_their_secrets_and_get_mounts(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "config" / "readers.yaml"
+            path.parent.mkdir()
+            path.write_text(yaml.safe_dump(self.guarded_config(), sort_keys=False))
+            with self.assertRaisesRegex(ValueError, r"Not set in .env: PDU_PASSWORD \(used by rack_outlet5_off\); "
+                                                    r"NOTIFY_URL \(used by rack_outlet5_off\)\. Store each with "
+                                                    r"./dashboard.sh secret PDU_PASSWORD, ./dashboard.sh secret NOTIFY_URL"):
+                manager.load_specs(path, root)
+            (root / ".env").write_text("PDU_PASSWORD=pw\nNOTIFY_URL=http://hook\n")  # OTHER_URL: unused action
+            specs = {spec.name: spec for spec in manager.load_specs(path, root)}
+            self.assertEqual((specs["ch552"].has_guards, specs["ch552"].uses_commands), (True, True))
+            self.assertEqual((specs["scale"].has_guards, specs["scale"].uses_commands), (False, False))
+            self.assertEqual(manager.reader_arguments(specs["ch552"], root)[-2:], ["--project-root", str(root.resolve())])
+            self.assertNotIn("--project-root", manager.reader_arguments(specs["scale"], root))
+            services = yaml.safe_load(manager.compose_overlay(list(specs.values())))["services"]
+            ch552 = services["serial-reader-ch552"]
+            self.assertIn("../.env:/app/.env:ro", ch552["volumes"])
+            self.assertIn("../scripts:/app/scripts:ro", ch552["volumes"])
+            self.assertEqual(ch552["command"][-2:], ["--project-root", "/app"])
+            scale = services["serial-reader-scale"]
+            self.assertFalse(any(".env" in v or "scripts" in v for v in scale["volumes"]))
+
+            # A guard of a disabled sensor needs nothing.
+            config = self.guarded_config()
+            config["readers"]["ch552"]["sensors"]["Sensor"]["enabled"] = False
+            config["readers"]["ch552"]["sensors"]["Other"] = {"enabled": True, "fields": [{"name": "x"}]}
+            config["readers"]["ch552"]["sample_line"] = "1,1"
+            path.write_text(yaml.safe_dump(config, sort_keys=False))
+            (root / ".env").write_text("")
+            self.assertFalse(next(s for s in manager.load_specs(path, root) if s.name == "ch552").has_guards)
+
+    def test_guard_errors_name_the_reader(self) -> None:
+        config = self.guarded_config()
+        config["readers"]["ch552"]["sensors"]["Sensor"]["guards"][0]["do"] = ["rack_outlet5_of"]
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "readers.yaml"
+            path.write_text(yaml.safe_dump(config, sort_keys=False))
+            with self.assertRaisesRegex(ValueError, "Reader 'ch552' Sensor 'Sensor' guard 1: unknown action "
+                                                    "'rack_outlet5_of'"):
+                manager.load_specs(path, ROOT)
+
+    def test_dashboards_show_guard_events_only_where_guards_exist(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "readers.yaml"
+            path.write_text(yaml.safe_dump(self.guarded_config(), sort_keys=False))
+            boards = manager.build_dashboards(path)
+            notes = boards["rack"]["annotations"]["list"]
+            self.assertEqual([n["name"] for n in notes], ["Guard events"])
+            self.assertIn('r._measurement == "guard_events"', notes[0]["target"]["query"])
+            self.assertIn('(r.setup == "ch552")', notes[0]["target"]["query"])
+            self.assertEqual(boards["scale"]["annotations"]["list"], [])
+
+    def test_selftest_checks_actions_without_switching(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from test_actions import FakeDevices
+
+        devices = FakeDevices()
+        self.addCleanup(devices.close)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "scripts").mkdir()
+            (root / "scripts" / "relay_off.py").write_text("print('off')\n")
+            (root / ".env").write_text(f"PDU_PASSWORD=pw\nNOTIFY_URL=http://127.0.0.1:{devices.port}/hook\n")
+            path = root / "readers.yaml"
+            path.write_text(yaml.safe_dump(self.guarded_config(f"127.0.0.1:{devices.port}"), sort_keys=False))
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertTrue(manager.test_actions(path, root))
+            text = out.getvalue()
+            self.assertIn(f"OK rack_outlet5_off: netBooter 127.0.0.1:{devices.port} answered, login works, "
+                          "outlet 5 is ON", text)
+            self.assertIn("OK rack_outlet5_off: message: 127.0.0.1 answers (no message sent)", text)
+            self.assertIn("OK relay1_off: python found (not run)", text)
+            self.assertIn("-- unused: not used by any guard of an enabled reader", text)
+            self.assertEqual(devices.bits, "11111")
+            self.assertEqual(devices.messages, [])
+            (root / ".env").write_text(f"PDU_PASSWORD=wrong\nNOTIFY_URL=http://127.0.0.1:{devices.port}/hook\n")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertFalse(manager.test_actions(path, root))
+            self.assertIn("FAILED rack_outlet5_off: login refused (HTTP 401)", out.getvalue())
+
+    def test_configure_keeps_actions_and_guards(self) -> None:
+        config = self.guarded_config()
+        text = manager_dump(config)
+        self.assertEqual(yaml.safe_load(text), config)
+        self.assertIn("actions:\n  rack_outlet5_off:\n    type: netbooter\n", text)
 
     def test_graph_query_uses_pushdown_filters(self) -> None:
         reader = {"measurement": "arduino_data", "setup": "ch552"}

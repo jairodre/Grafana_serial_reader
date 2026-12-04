@@ -22,6 +22,9 @@ defaults:
 # and give several sensors the same title to draw them in one graph.
 # Add `dashboard: Name` to a reader (or under defaults) to put its graphs on their own
 # Grafana dashboard; readers without it go to "Serial Sensor Overview".
+# To arrange a dashboard's panels yourself, add a top-level `dashboards:` section with
+# a `layout:` (rows of sensor names; "Name latest" = its latest values): see
+# examples/dashboard-layout.yaml.
 # delimiter can also be set per reader; write tabs in sample_line as \t inside quotes.
 readers:
   device1:

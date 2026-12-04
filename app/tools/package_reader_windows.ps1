@@ -13,7 +13,7 @@ $Python = Join-Path $BuildDir "venv\Scripts\python.exe"
 foreach ($Pair in @(@("reader", "reader"), @("reader_manager", "reader-manager"))) {
     & $Python -m PyInstaller --clean --onefile --name $Pair[1] `
         --distpath (Join-Path $ReaderDir "bin") --workpath (Join-Path $BuildDir "work") --specpath $BuildDir `
-        --paths $ReaderDir --hidden-import pm1xx --hidden-import pyvisa_py `
+        --paths $ReaderDir --hidden-import pm1xx --hidden-import actions --hidden-import pyvisa_py `
         --collect-submodules pyvisa_py --collect-all libusb_package `
         (Join-Path $ReaderDir "$($Pair[0]).py")
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed for $($Pair[0])." }

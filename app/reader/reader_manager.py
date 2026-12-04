@@ -37,6 +37,8 @@ class ReaderSpec:
     root_rotate_hours: float
     device_reset_seconds: float
     kind: str = "serial"  # "serial" or "pm1xx" (Thorlabs power meter over USB)
+    has_guards: bool = False      # a sensor of this reader has guards: (needs .env, --project-root)
+    uses_commands: bool = False   # one of its guards runs a command action (needs scripts/)
 
     @property
     def slug(self) -> str:
@@ -51,6 +53,16 @@ def load_pm1xx() -> Any:
     import pm1xx
 
     return pm1xx
+
+
+def load_actions() -> Any:
+    """Import the guards/actions module that sits next to this file."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import actions
+
+    return actions
 
 
 def is_power_meter(reader: dict[str, Any]) -> bool:
@@ -273,6 +285,9 @@ def load_specs(
     specs: list[ReaderSpec] = []
     slugs: set[str] = set()
     dashboard_names: dict[str, str] = {}
+    actions_module = load_actions()
+    actions = actions_module.parse_actions(data.get("actions"), workdir=project_root)
+    all_guards = []
     ports: set[str] = set()
     basenames: set[str] = set()
 
@@ -281,6 +296,11 @@ def load_specs(
             continue
         merged = reader_config(defaults, raw)
         validate_sensor_config(merged, str(name))
+        try:
+            guards = actions_module.reader_guards(merged, actions)
+        except ValueError as error:
+            raise ValueError(f"Reader '{name}' {error}") from None
+        all_guards.extend(guards)
         board = reader_dashboard(merged, str(name))
         if dashboard_names.setdefault(dashboard_uid(board), board) != board:
             raise ValueError(
@@ -308,6 +328,8 @@ def load_specs(
             ),
             device_reset_seconds=float(merged.get("device_reset_seconds", 2)),
             kind="pm1xx" if is_power_meter(merged) else "serial",
+            has_guards=bool(guards),
+            uses_commands=any(a.type_name == "command" for g in guards for a in g.actions),
         )
         if not spec.port:
             raise ValueError(f"Reader '{name}' has no port")
@@ -338,6 +360,19 @@ def load_specs(
         ports.add(spec.port)
         basenames.add(spec.output_basename)
         specs.append(spec)
+
+    secrets = actions_module.Secrets(project_root / ".env")
+    missing = [
+        f"{secret} (used by {', '.join(users)})"
+        for secret, users in actions_module.needed_secrets(all_guards).items()
+        if not secrets.has(secret)
+    ]
+    if missing:
+        names = [item.split(" ")[0] for item in missing]
+        raise ValueError(
+            "Not set in .env: " + "; ".join(missing) + ". Store each with "
+            + ", ".join(f"./dashboard.sh secret {n}" for n in names)
+        )
 
     if not specs and not allow_none_enabled:
         raise ValueError(
@@ -401,6 +436,8 @@ def reader_arguments(
     ]
     if stop_file is not None:
         arguments += ["--stop-file", str(stop_file)]
+    if spec.has_guards:
+        arguments += ["--project-root", str(project_root.resolve())]
     return arguments
 
 
@@ -867,6 +904,9 @@ def compose_overlay(specs: list[ReaderSpec]) -> str:
                 "../data:/app/data",
                 "../config/readers.yaml:/app/readers.yaml:ro",
                 *(["/dev/bus/usb:/dev/bus/usb"] if spec.kind == "pm1xx" else []),
+                # Guards read their passwords/URLs from .env and run scripts from scripts/.
+                *(["../.env:/app/.env:ro"] if spec.has_guards else []),
+                *(["../scripts:/app/scripts:ro"] if spec.uses_commands else []),
             ],
             "command": [
                 "python", "/app/reader.py",
@@ -883,6 +923,7 @@ def compose_overlay(specs: list[ReaderSpec]) -> str:
                 "--csv-rotate-hours", str(spec.csv_rotate_hours),
                 "--root-rotate-hours", str(spec.root_rotate_hours),
                 "--device-reset-seconds", str(spec.device_reset_seconds),
+                *(["--project-root", "/app"] if spec.has_guards else []),
             ],
             "depends_on": {"influxdb": {"condition": "service_healthy"}},
             "labels": {"lab-dashboard.reader": "true", "lab-dashboard.reader-name": spec.name},
@@ -993,6 +1034,10 @@ def dashboard_groups(path: Path) -> list[dict[str, Any]]:
                 "measurement": str(merged.get("measurement", "arduino_data")),
                 "port": str(merged.get("port", "")),
                 "kind": "pm1xx" if meter else "serial",
+                "guards": any(
+                    isinstance(sensor, dict) and sensor.get("enabled", False) and sensor.get("guards")
+                    for sensor in (merged.get("sensors") or {}).values()
+                ),
                 "groups": list(groups.values()),
             }
         )
@@ -1286,6 +1331,29 @@ def layout_placements(
     return placements
 
 
+def guard_annotations(readers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Markers for guard events (trip, back to normal, ...) of this dashboard's readers."""
+    setups = sorted({reader["setup"] for reader in readers if reader.get("guards")})
+    if not setups:
+        return []
+    setup_test = " or ".join(f"r.setup == {flux_string(setup)}" for setup in setups)
+    query = "\n".join([
+        "from(bucket: v.defaultBucket)",
+        "  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)",
+        f'  |> filter(fn: (r) => r._measurement == "guard_events" and r._field == "text" and ({setup_test}))',
+        '  |> keep(columns: ["_time", "_value", "event"])',
+        "  |> group()",
+    ])
+    return [{
+        "name": "Guard events",
+        "datasource": DATASOURCE,
+        "enable": True,
+        "iconColor": "red",
+        "target": {"refId": "Anno", "query": query},
+        "mappings": {"text": {"source": "field", "value": "_value"}},
+    }]
+
+
 def build_dashboard(
     title: str,
     readers: list[dict[str, Any]],
@@ -1387,7 +1455,7 @@ def build_dashboard(
         )
 
     return {
-        "annotations": {"list": []},
+        "annotations": {"list": guard_annotations(readers)},
         "description": f"{GENERATED_MARKER} by the launcher on start, startservices, and "
                        "resetscripts. Edits saved in Grafana are replaced on the next change; "
                        "use Save as for a custom copy.",
@@ -1487,7 +1555,46 @@ def run_self_tests(
             if result.returncode:
                 return result.returncode
     print("All enabled reader self-tests passed; temporary test files were removed.")
+    if not test_actions(config_path or project_root / "config" / "readers.yaml", project_root):
+        return 1
     return 0
+
+
+def test_actions(config_path: Path, project_root: Path) -> bool:
+    """Check every action a guard of an enabled reader uses, without switching anything
+    or sending a message: a netbooter reads its outlet states, http/notify check that
+    the host answers, command checks that the program exists."""
+    actions_module = load_actions()
+    data = read_yaml(config_path)
+    actions = actions_module.parse_actions(data.get("actions"), workdir=project_root)
+    if not actions:
+        return True
+    defaults = data.get("defaults", {}) or {}
+    used: dict[str, Any] = {}
+    for raw in data["readers"].values():
+        if isinstance(raw, dict) and raw.get("enabled", False):
+            for guard in actions_module.reader_guards(reader_config(defaults, raw), actions):
+                for action in guard.actions:
+                    used[action.name] = action
+    secrets = actions_module.Secrets(project_root / ".env")
+    ok = True
+    print("Testing actions (nothing is switched and no message is sent)...")
+    for name, action in actions.items():
+        if name not in used:
+            print(f"  -- {name}: not used by any guard of an enabled reader")
+            continue
+        checks = [("", action.selftest)]
+        if action.notifier is not None and action.type_name != "notify":
+            checks.append(("message: ", action.notifier.selftest))
+        for prefix, check in checks:
+            try:
+                print(f"  OK {name}: {prefix}{check(secrets)}")
+            except Exception as error:
+                ok = False
+                print(f"  FAILED {name}: {prefix}{error}")
+    if not ok:
+        print("Some actions failed: check host, user, and the .env entries (./dashboard.sh secret NAME).")
+    return ok
 
 
 def run_manager(

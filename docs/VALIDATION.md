@@ -62,6 +62,59 @@ generated files in `app/runtime/`; `.gitignore` added; scaffold helpers removed)
 - Not run here: real `docker compose` (path resolution checked against the
   Docker documentation), `dashboard.ps1`, and the packaging scripts.
 
+## 2026-12-04 update: guards and actions
+
+- New `app/reader/actions.py`: action types `netbooter`, `http`, `command`,
+  `notify`; per-action `notify:` messages; guards under sensors
+  (`above`/`below`, `for_seconds`, `clear_below`/`clear_above`, `do`, `dry_run`).
+- `app/tests/test_actions.py` runs guards against a simulated netBooter and
+  webhook (a local HTTP server with `$A3`/`$A5` and Basic auth): trip after
+  `for_seconds` (a normal reading restarts the count), nothing repeated while
+  tripped, "on again" detected and switched off again, back to normal, a second
+  trip later; `below` with `clear_above`; NaN ignored; dry run switches nothing;
+  a wrong password reported after 3 attempts and not retried within 60 s; JSON
+  escaping, plain-text body, GET URL placeholders; command success, exit code,
+  timeout; `.env` parsing with quotes and `$`; every configuration error.
+- `test_reader.py` runs a power-meter reader (simulated meter, ~500 mW) with a
+  guard `above: 400` on a `unit: mW` field: the simulated outlet is switched
+  off, the message is sent, and `laser_guard_events.csv` and the InfluxDB event
+  are written.
+- `test_reader_manager.py`: missing `.env` names stop `validate` with the
+  `secret` command to run; readers with guards get `--project-root` and the
+  `.env` (and `scripts/` for command actions) mounts, others are unchanged;
+  "Guard events" annotations only on dashboards with guards; `test_actions()`
+  checks without switching or sending and reports a refused login; `configure`
+  keeps `actions:` and `guards:`; `examples/guards-and-actions.yaml` validates.
+- The launcher's `secret` command was run with plain, `$`, space, and `'`
+  values (quoting and refusal checked) and refuses launcher-managed names;
+  `credentials` lists action secrets. `dashboard.ps1` received static review
+  only (no PowerShell here).
+- Without guards, the generated dashboards of every example are identical to
+  before. 90 Python and 4 shell tests pass.
+- Not yet checked on the Pi: a real NP-05B (the `$A5` answer format is taken
+  from Synaccess documentation), real Docker mounts, and the Grafana annotation
+  display.
+
+## 2026-12-04 update: faster dashboards and `dashboards: layout`
+
+- Graph queries filter with `==`/`or` on tags instead of `contains()`, so
+  InfluxDB filters in storage; the Pi user confirmed the hand-edited query was
+  more responsive before it was built into the generator.
+- Latest-values panels reuse their graph's result (`-- Dashboard --` datasource,
+  `panelId`), one InfluxDB query per graph; they run their own `last()` query only
+  when their graph is under another section header.
+- `dashboards: <name>: layout:` places panels by sensor name (`X`, `X latest`,
+  `X:width`, `reader.sensor`), with `{row: ...}` headers, `{height: ...}` rows,
+  `"| a | b |"` rows, and `others: show|hide`.
+- Without a layout, the generated dashboard JSON of every example is identical to
+  the previous version (compared before and after the change).
+- Unit tests: placement, widths and heights, sections and own queries, unlisted
+  panels, disabled readers and sensors skipped, every error message, `validate`
+  output, and `configure` keeping layout rows on one line. 74 Python and 4 shell
+  tests pass; `examples/dashboard-layout.yaml` passes the example test.
+- The user's 1OPC configuration with both layouts passes `validate`.
+- Not yet checked on the Pi: the layout in a running Grafana.
+
 ## 2026-12-03 update: `configure` device type and tidy `readers.yaml`
 
 Found on the Raspberry Pi: `configure` could only set up serial readers, so the

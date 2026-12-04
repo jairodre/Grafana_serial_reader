@@ -603,7 +603,7 @@ The reader has project-specific Python code and packages. Its Dockerfile says:
 FROM python:3.12-slim
 COPY requirements.txt ./
 RUN python -m pip install --no-cache-dir --requirement requirements.txt
-COPY reader.py reader_manager.py pm1xx.py ./
+COPY reader.py reader_manager.py pm1xx.py actions.py ./
 ```
 
 It starts from a small Python image, installs the packages in `app/reader/requirements.txt`, and copies the two Python programs. `dashboard.sh` builds it as:
@@ -1643,6 +1643,7 @@ Useful commands:
 - It uses the host receive time, not a device-provided timestamp.
 - It uses one shared configured InfluxDB bucket. More buckets can be created through InfluxDB if needed, but managed readers use `INFLUX_BUCKET` from `.env` by design.
 - It does not expose Grafana/InfluxDB to the LAN by default; ports bind to `127.0.0.1` for safety.
+- Guards only switch things **off** and are a software interlock: if the computer, its network, or the reader stops, nothing trips. They do not replace hardware protection.
 
 These are deliberate boundaries for a simple, maintainable first version. Add a new abstraction only when a real second protocol or workflow requires it.
 
@@ -2120,6 +2121,70 @@ This version does not replay old database writes from CSV/ROOT automatically. Th
 | `build_parser` | Declares every reader command-line argument and default (including `--simulate-meter`). |
 | `main` | Installs signal handlers, chooses self-test/live mode, reports fatal errors, and returns exit status. |
 
+### `actions.py`: guards and actions
+
+`actions.py` is imported by both the reader and the manager (like `pm1xx.py`).
+The user-facing description is in the README section "Guards"; this is how it
+is built.
+
+**Configuration.** `parse_actions()` reads the top-level `actions:` section into
+one object per action, by `type:` (`ACTION_TYPES`):
+
+| Class | `run()` | `state()` | `selftest()` (never switches or sends) |
+|---|---|---|---|
+| `NetBooter` | GET `http://<host>/cmd.cgi?$A3 <outlet> 0` with HTTP Basic auth; `$AF` in the answer is a failure; then `$A5` confirms the outlet is off | `$A5`: the first all-0/1 token, rightmost bit = outlet 1 | `$A5`: login works and the outlet exists |
+| `HttpAction` | GET/POST/PUT the URL; HTTP 2xx is success | — | TCP connect to the host |
+| `CommandAction` | `subprocess.run(run, cwd=project root, timeout)`; exit 0 is success | — | the program (and any `scripts/...` path) exists |
+| `NotifyAction` | nothing (`switches = False`) | — | TCP connect to the webhook host |
+
+Each action may carry a `Notifier` (`notify:` block; for `NotifyAction` its own
+settings): `message` (event `trip`), `message_on_again`, `message_normal`.
+Messages are templates; `fill()` replaces only the known `{placeholders}`, so
+JSON braces in a `body:` survive, and values are JSON-escaped when the body is
+JSON (`is_json_template()`) or URL-quoted when they go into a GET URL. Without
+`body:`, a message is POSTed as `{"text": "<message>"}`.
+
+`parse_guards()` reads a sensor's `guards:` list into `GuardSpec`s and checks
+them against the sensor's fields and the actions: one of `above`/`below`,
+`clear_below`/`clear_above` on the correct side, `for_seconds` 0–86400, known and
+unique action names, `skip: true` fields rejected, and `message_on_again` only
+with an action that can read state. `reader_guards()` collects the guards of a
+reader's enabled sensors; `needed_secrets()` lists the `.env` names their
+actions use.
+
+**Secrets.** `Secrets` reads `<project>/.env` directly (literal `NAME=value`,
+optional surrounding single quotes) and falls back to the environment. Readers
+do not get these values through Docker Compose, whose `.env` interpolation would
+change a `$` in a password. `load_specs()` fails when a name used by a guard of
+an enabled reader is missing, naming the `./dashboard.sh secret` command.
+
+**Runtime.** `reader.start_guards()` maps each guard to the index of its field in
+the saved values (and, for a power-meter field shown in mW/µW, the factor from
+W), then starts a `GuardRunner`:
+
+- `update(values)` runs on the reader thread after each written sample. Per
+  guard it tracks `past_since` (first reading of the current run past the limit)
+  and `normal_since`; non-finite values are ignored. Armed and past for
+  `for_seconds` -> state tripped, job `trip`. Tripped and normal for
+  `for_seconds` -> armed, job `normal`. Tripped, past for `for_seconds`, and the
+  last device read said "on" -> job `trip` again (not before
+  `FAILED_RETRY_SECONDS` after a failed switch).
+- A worker thread runs the jobs: switching actions first (3 attempts,
+  `RETRY_DELAY_SECONDS` apart), then the messages with `{result}`. After a
+  trip it reads the device state, and while tripped every `STATUS_SECONDS`
+  (10 s); an off -> on change sends `message_on_again`. `dry_run` replaces the
+  switching with "WOULD switch ..." and skips the state reads.
+- Each event goes to `on_event`: a `[GUARD]` log line, a row of
+  `data/csv/<basename>_guard_events.csv`, and an InfluxDB point
+  (`guard_events`, tags `setup`/`guard`/`event`, fields `text`/`value`), which
+  the generated dashboards show as "Guard events" annotations.
+- `close()` (on stop) lets running jobs finish for up to 5 s.
+
+**Deployment.** Readers with guards get `--project-root`: the project folder on
+macOS/Windows, `/app` in Docker, where the overlay mounts `../.env:/app/.env:ro`
+and, for `command` actions, `../scripts:/app/scripts:ro`. Readers without
+guards are unchanged. `run_self_tests()` ends with `test_actions()`.
+
 ---
 
 ## 25. PowerShell launcher and host-reader process control
@@ -2314,6 +2379,18 @@ Do not put a manually written reader service in `app/compose.yaml`; generated re
 ### D. Add a new output format or protocol
 
 CSV, ROOT, and Influx are implemented as output sinks in `reader.py`. A real new format such as Parquet should follow the same shape: create a sink that opens, writes accepted rows, flushes, and closes; then extend validation and the allowed `outputs` list. A non-flat protocol (binary, JSON, TCP) is a larger change: keep the manager/configuration contract, but replace or extend the “read bytes -> parse numeric line” section. Do not introduce generic `drivers/` or `parsers/` folders until a second protocol actually exists.
+
+### E. Add a new guard action type
+
+A device that has a URL already works with `type: http`, and anything scriptable
+with `type: command`. For a device that deserves its own type (its own protocol,
+or the ability to report its state), add a subclass of `Action` in
+`actions.py` with `type_name`, `keys` (its settings), `__init__` (check them),
+`run()`, `selftest()`, and, if it can read its device, `reads_state = True` and
+`state()` returning "on"/"off"/None. Register it in `ACTION_TYPES`, add a test
+with a simulated device in `app/tests/test_actions.py`, and a row to the README
+table. Guards, secrets, dry runs, messages, events, and the launcher need no
+change. A new Python dependency goes in `app/reader/requirements.txt`.
 
 ---
 
@@ -2527,6 +2604,11 @@ GRAFANA_PASSWORD=<generated>
 - `INFLUX_RETENTION` is used while the bucket is first created. Later edits require `./dashboard.sh retention` because changing text in `.env` cannot alter an already-created bucket by itself.
 - `INFLUX_TOKEN` authenticates writers and Grafana’s datasource; it is not something you type into a normal Grafana plot. The provisioned datasource receives it automatically.
 - `chmod 600 .env` means only the project owner can read/write it on Unix-like systems.
+- Guard actions add their own lines, named by `password_env:`/`url_env:` in
+  `readers.yaml` (for example `PDU_PASSWORD`, `NOTIFY_URL`). `./dashboard.sh secret
+  NAME` writes them without echoing the value; values containing spaces or
+  `$ " # \ `` are stored in single quotes so Docker Compose reads them literally.
+  Readers with guards read `.env` themselves (mounted read-only in Docker).
 
 ### `app/compose.yaml`
 
@@ -2595,7 +2677,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY requirements.txt ./
 RUN python -m pip install --no-cache-dir --requirement requirements.txt
-COPY reader.py reader_manager.py pm1xx.py ./
+COPY reader.py reader_manager.py pm1xx.py actions.py ./
 ```
 
 `FROM` chooses a compact Linux Python base. `ENV` disables `.pyc` files and makes log output immediately visible to Docker. `WORKDIR` makes `/app` the default directory. `COPY` copies files into the image; `RUN` happens during image build, not every reading. The final `CMD` only provides a harmless default; Compose/manager supplies the actual reader command.
@@ -2623,6 +2705,8 @@ COPY reader.py reader_manager.py pm1xx.py ./
 `reader.py` is sensor-agnostic. It accepts command-line arguments from the manager, selects one reader configuration, opens its serial port (splitting each flat numeric line with the reader's `delimiter` and keeping the saved columns) or its power meter (through `pm1xx.py`), and sends each sample to the enabled CSV/ROOT sinks and its `plot: true` values to InfluxDB. Power-meter readers also write `<file>_metadata.csv`. Sensor-specific names/order live only in YAML.
 
 `pm1xx.py` finds and selects Thorlabs meters, applies wavelength and bandwidth, reads power and temperature, and provides the simulated meter used by `selftest`.
+
+`actions.py` holds the guards and their actions (netBooter, HTTP, command, message): configuration checks, the guard state machine, and the background worker that switches and sends messages (section 24).
 
 ### Grafana provisioning YAML and dashboard JSON
 

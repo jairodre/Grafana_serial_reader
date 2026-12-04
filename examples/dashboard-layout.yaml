@@ -1,0 +1,133 @@
+# Two dashboards arranged with `dashboards: <name>: layout:` (a real lab setup):
+#   1OPC        voltage/temperature/current (one device) + a scale
+#   1OPC CH552  an 11-value CH552 board + a Thorlabs power meter (L3 power)
+# Layout lines are rows of panels across the screen, named by SENSOR name:
+#   L2          the graph of sensor L2
+#   L2 latest   the latest-values panel of that graph
+#   L3:16       16 of the 24 columns (panels without a width share the rest)
+#   {row: Title}, {height: 6, panels: [...]}   a section header, a row height
+# Panels not listed are added below the layout (others: hide leaves them out).
+# To use: cp examples/dashboard-layout.yaml config/readers.yaml, set `port:` for your devices,
+# then ./dashboard.sh validate, ./dashboard.sh selftest, ./dashboard.sh resetscripts
+
+defaults:
+  delimiter: auto      # tab or spaces, whichever the line uses
+  baudrate: 115200
+  outputs: [csv, root]
+
+dashboards:
+  1OPC:
+    layout:
+      - [Voltage latest, Temperature latest, Current latest, Scale latest]
+      - [Voltage, Temperature]
+      - [Current, Scale]
+  1OPC CH552:
+    layout:
+      - [L2 latest, L2_Total latest, L3 latest, L3_Total latest]
+      - [L3_Power latest, L3_Temp latest, Rack latest]
+      - [L2, L2_Total]
+      - [L3, L3_Total]
+      - [L3_Power, L3_Temp, Rack]
+
+readers:
+  # ---------------- Dashboard "1OPC" ----------------
+  voltage1opc:
+    enabled: true
+    port: /dev/ttyACM1
+    dashboard: 1OPC
+    setup: voltage1opc
+    output_basename: voltage-temp-current
+    sample_line: "6780\t12.98\t-1021"     # voltage, temperature, current
+    sensors:
+      Voltage:
+        enabled: true
+        title: Voltage 1OPC
+        fields:
+          - {name: voltage}
+      Temperature:
+        enabled: true
+        title: Temperature
+        fields:
+          - {name: temperature}
+      Current:
+        enabled: true
+        title: Current
+        fields:
+          - {name: current}
+
+  scale1opc:
+    enabled: true
+    port: /dev/ttyACM0
+    dashboard: 1OPC
+    setup: scale1opc
+    output_basename: scale1opc
+    sample_line: "16074"
+    sensors:
+      Scale:
+        enabled: true
+        title: Scale
+        fields:
+          - {name: weight}
+
+  # ---------------- Dashboard "1OPC CH552" ----------------
+  ch552:
+    enabled: true
+    port: /dev/ttyACM2
+    dashboard: 1OPC CH552
+    setup: ch552
+    output_basename: ch552
+    sample_line: "1.184\t1.176\t1.208\t3.568\t0.000\t0.000\t0.000\t0.000\t24.338\t0.032\t0.000"
+    sensors:
+      L2:
+        enabled: true
+        title: L2 U1, U2, U3
+        fields:
+          - {name: U1}
+          - {name: U2}
+          - {name: U3}
+      L2_Total:
+        enabled: true
+        title: L2 Total
+        fields:
+          - {name: Total}
+      L3:
+        enabled: true
+        title: L3 U1, U2, U3
+        fields:
+          - {name: U1}
+          - {name: U2}
+          - {name: U3}
+      L3_Total:
+        enabled: true
+        title: L3 Total
+        fields:
+          - {name: Total}
+      Rack:
+        enabled: true
+        title: Temperature rack
+        fields:
+          - {name: temperature, unit: C}
+      Spare:
+        enabled: true
+        fields:
+          - {name: spare1, plot: false}   # expected 0: saved to files, not plotted
+          - {name: spare2, plot: false}
+
+  l3power:                        # Thorlabs power meter on USB (no /dev port, no baudrate)
+    enabled: true
+    port: auto                    # the only meter connected, or its serial number
+    dashboard: 1OPC CH552
+    setup: l3power
+    output_basename: l3power
+    pm1xx: {sample_rate_hz: 10}   # wavelength and bandwidth: kept as set on the meter
+    sensors:
+      L3_Power:
+        enabled: true
+        title: L3 power
+        fields:
+          - {name: power, unit: W}          # Grafana picks nW/µW/mW automatically
+      L3_Temp:
+        enabled: true
+        title: L3 Temp
+        fields:
+          - {name: temperature, unit: C}    # sensor-head temperature

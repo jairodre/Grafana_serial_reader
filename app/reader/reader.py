@@ -70,6 +70,77 @@ def load_pm1xx() -> Any:
     return pm1xx
 
 
+def load_actions() -> Any:
+    """Import the guards/actions module that sits next to this file."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import actions
+
+    return actions
+
+
+def guard_events_file(data_dir: Path, basename: str) -> Path:
+    return data_dir / "csv" / f"{basename}_guard_events.csv"
+
+
+def start_guards(
+    args: argparse.Namespace,
+    channels: Sequence[Channel],
+    influx_sink: "InfluxSink | None",
+) -> Any:
+    """Start the guards of this reader's sensors, or return None when it has none."""
+    config_path = Path(args.config).resolve()
+    with config_path.open("r", encoding="utf-8") as stream:
+        full = yaml.safe_load(stream) or {}
+    merged = load_selected_config(config_path, args.reader)
+    if not any(isinstance(s, dict) and s.get("guards") for s in (merged.get("sensors") or {}).values()):
+        return None
+    actions_module = load_actions()
+    project_root = Path(args.project_root).resolve()
+    actions = actions_module.parse_actions(full.get("actions"), workdir=project_root)
+    specs = actions_module.reader_guards(merged, actions)
+    entries = []
+    for spec in specs:
+        index = next((i for i, c in enumerate(channels) if c.sensor == spec.sensor and c.name == spec.field), None)
+        if index is None:
+            continue
+        channel = channels[index]
+        factor, unit = 1.0, channel.unit
+        if channel.grafana_unit:  # power meter field shown in mW/µW/...: limits use that unit
+            unit, factor = load_pm1xx().power_unit(channel.grafana_unit)
+        entries.append((spec, index, factor, unit))
+    if not entries:
+        return None
+    secrets = actions_module.Secrets(project_root / ".env")
+    for name, users in actions_module.needed_secrets([e[0] for e in entries]).items():
+        if not secrets.has(name):
+            print(f"[GUARD WARNING] {name} is not set in .env (used by {', '.join(users)}); "
+                  f"run ./dashboard.sh secret {name}", flush=True)
+    events_path = guard_events_file(Path(args.data_dir).resolve(), validate_basename(args.file))
+
+    def on_event(event: Any) -> None:
+        print(f"[GUARD] {event.text}", flush=True)
+        events_path.parent.mkdir(parents=True, exist_ok=True)
+        new = not events_path.exists()
+        with events_path.open("a", newline="", encoding="utf-8") as stream:
+            writer = csv.writer(stream)
+            if new:
+                writer.writerow(["time_utc", "guard", "event", "value", "unit", "text"])
+            writer.writerow([event.time.isoformat(), event.guard, event.event,
+                             "" if not math.isfinite(event.value) else f"{event.value:.9g}", event.unit, event.text])
+        if influx_sink is not None:
+            influx_sink.write_event(event.time, event.guard, event.event, event.text, event.value)
+
+    for spec, _, _, unit in entries:
+        what = ", ".join(a.name for a in spec.actions)
+        clear = "" if spec.clear == spec.limit else f", normal at {spec.clear:g}"
+        print(f"  Guard:       {spec.sensor}.{spec.field} {spec.direction} {spec.limit:g} {unit} "
+              f"for {spec.for_seconds:g} s{clear} -> {what}{' (dry run)' if spec.dry_run else ''}")
+    print(f"  Guard events: {events_path}")
+    return actions_module.GuardRunner(str(args.reader or ""), entries, secrets, on_event)
+
+
 def grafana_units_metadata(channels: Sequence[Channel]) -> dict[str, str]:
     """Metadata entry naming the power fields Grafana shows in another unit than the files."""
     shown = [f"{c.display_name} [{c.grafana_unit}]" for c in channels if c.plot and c.grafana_unit]
@@ -483,6 +554,23 @@ class InfluxSink:
         if points:
             self._write_api.write(bucket=self.bucket, org=self.org, record=points)
 
+    def write_event(self, timestamp: datetime, guard: str, event: str, text: str, value: float) -> None:
+        """A guard event, as measurement guard_events (shown as markers on the dashboards)."""
+        point = (
+            self._Point("guard_events")
+            .tag("setup", self.setup)
+            .tag("guard", guard)
+            .tag("event", event)
+            .field("text", text)
+            .time(timestamp)
+        )
+        if math.isfinite(float(value)):
+            point = point.field("value", float(value))
+        try:
+            self._write_api.write(bucket=self.bucket, org=self.org, record=point)
+        except Exception as error:
+            print(f"[INFLUX ERROR] guard event not stored: {error}", flush=True)
+
     def _worker(self) -> None:
         while not self._stop.is_set():
             try:
@@ -742,6 +830,7 @@ def run_reader(args: argparse.Namespace) -> int:
     files.describe()
     print(f"  InfluxDB:    {influx_url} / {influx_bucket}")
     print(f"  Measurement: {args.measurement}")
+    guards = start_guards(args, channels, influx_sink)
 
     valid = 0
     invalid = 0
@@ -779,6 +868,8 @@ def run_reader(args: argparse.Namespace) -> int:
 
                         timestamp = datetime.now(timezone.utc)
                         files.write(timestamp, values)
+                        if guards is not None:
+                            guards.update(values)
                         valid += 1
                         if time.monotonic() - last_status >= args.status_seconds:
                             print(f"[{timestamp.isoformat()}] valid={valid}, invalid={invalid}")
@@ -787,6 +878,8 @@ def run_reader(args: argparse.Namespace) -> int:
                 print(f"[SERIAL ERROR] {error}; retrying in {args.reconnect_seconds}s")
                 time.sleep(args.reconnect_seconds)
     finally:
+        if guards is not None:
+            guards.close()
         files.close()
         print(f"Stopped. valid={valid}, invalid={invalid}")
     return 0
@@ -849,6 +942,7 @@ def run_power_meter_reader(args: argparse.Namespace, config: dict[str, Any]) -> 
     print(f"  Bandwidth:   {meter.settings.bandwidth or 'unchanged'}")
     print(f"  Fields:      {', '.join(c.display_name for c in channels)}")
     print(f"  InfluxDB:    {influx_url} / {influx_bucket}")
+    guards = start_guards(args, channels, influx_sink)
 
     files: Outputs | None = None
     samples = 0
@@ -893,6 +987,8 @@ def run_power_meter_reader(args: argparse.Namespace, config: dict[str, Any]) -> 
                     values = [meter.read(channel.name) for channel in channels]
                     timestamp = datetime.now(timezone.utc)
                     files.write(timestamp, values)
+                    if guards is not None:
+                        guards.update(values)
                     samples += 1
                     now = time.monotonic()
                     if now - last_status >= args.status_seconds:
@@ -914,6 +1010,8 @@ def run_power_meter_reader(args: argparse.Namespace, config: dict[str, Any]) -> 
                 meter.close()
                 wait_or_stop(args.reconnect_seconds, args.stop_file)
     finally:
+        if guards is not None:
+            guards.close()
         if meter.close():
             print("Power meter returned to Local (front panel usable again).", flush=True)
         if files is not None:
@@ -1087,6 +1185,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--device-reset-seconds", type=float, default=2.0)
     parser.add_argument("--status-seconds", type=float, default=1800.0)
     parser.add_argument("--stop-file", default=None, help="Optional graceful-stop flag file")
+    parser.add_argument(
+        "--project-root",
+        default=str(default_project_dir()),
+        help="Project folder: guards read secrets from its .env and run command actions in it",
+    )
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument(
         "--simulate-meter",
