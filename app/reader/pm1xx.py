@@ -21,6 +21,24 @@ from typing import Any, Callable
 
 THORLABS_VENDOR_ID = "0x1313"
 QUANTITIES = {"power": "W", "temperature": "C"}
+FIELD_NAME_RULE = (
+    "must start with power or temp, in any letter case "
+    "(for example power, Power2, POWER_laser, temperature, Temp_head)"
+)
+
+
+def quantity_of(name: Any) -> str | None:
+    """Return the quantity a power-meter field reads, from the start of its name.
+
+    power, Power1, POWER_laser -> power; temp, Temperature, TEMP_head2 -> temperature.
+    Anything else -> None.
+    """
+    key = str(name or "").strip().lower()
+    if key.startswith("power"):
+        return "power"
+    if key.startswith("temp"):
+        return "temperature"
+    return None
 BANDWIDTHS = {"high", "low"}
 
 
@@ -279,9 +297,10 @@ class Pm1xxMeter:
         """Read one quantity; temperature is NaN when the head has no sensor."""
         if self._inst is None:
             raise ConnectionError("The power meter is not connected")
-        if quantity == "power":
+        kind = quantity_of(quantity)
+        if kind == "power":
             return float(self._inst.query("MEAS:POW?").strip())
-        if quantity == "temperature":
+        if kind == "temperature":
             if not self.temperature_supported:
                 return float("nan")
             return float(self._inst.query("MEAS:TEMP?").strip())

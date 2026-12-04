@@ -172,13 +172,10 @@ def load_layout(
             "and at least one field without skip: true)"
         )
     if is_power_meter(config):
-        quantities = load_pm1xx().QUANTITIES
+        pm1xx = load_pm1xx()
         for channel in channels:
-            if channel.name not in quantities:
-                raise ValueError(
-                    f"Power-meter field {channel.display_name} must be named "
-                    + " or ".join(sorted(quantities))
-                )
+            if pm1xx.quantity_of(channel.name) is None:
+                raise ValueError(f"Power-meter field {channel.display_name} {pm1xx.FIELD_NAME_RULE}")
             if channel.dtype != "float":
                 raise ValueError(f"Power-meter field {channel.display_name} must not set type: int")
     return channels, column
@@ -854,7 +851,9 @@ def run_power_meter_reader(args: argparse.Namespace, config: dict[str, Any]) -> 
                     f"bandwidth {info['bandwidth_set']}, temperature sensor {info['temperature_supported']}",
                     flush=True,
                 )
-                if any(c.name == "temperature" for c in channels) and not meter.temperature_supported:
+                pm1xx = load_pm1xx()
+                if (any(pm1xx.quantity_of(c.name) == "temperature" for c in channels)
+                        and not meter.temperature_supported):
                     print("[NOTE] This sensor head has no temperature sensor; temperature is saved as nan "
                           "and not sent to Grafana.", flush=True)
                 metadata = {**base_metadata, **info}

@@ -67,13 +67,22 @@ chmod +x dashboard.sh app/tools/*.sh   # only needed if unpacking lost the permi
 ./dashboard.sh start
 ```
 
-`configure` sets up the reader step by step: answer `y` to enable it, then
-choose the port, baud rate, and separator, and paste one line exactly as your
-device sends it. If that line has a different number of values than the
-reader's fields, `configure` offers to create matching generic fields (`CH1` …
-`CHn`) that you can rename later in `config/readers.yaml`. Answering `n` saves
-the file with the reader disabled and prints what to edit by hand; nothing is
-acquired until a reader is enabled.
+`configure` sets up the reader step by step. Answer `y` to enable it, then
+choose the **device type**:
+
+- `serial` (default): choose the port, baud rate, and separator, and paste one
+  line exactly as your device sends it. If that line has a different number of
+  values than the reader's fields, `configure` offers to create matching generic
+  fields (`CH1` … `CHn`) that you can rename later in `config/readers.yaml`.
+- `pm` (Thorlabs power meter on USB): give `auto` or the meter's serial number
+  (for example `M01286907`), the readings per second, wavelength, and bandwidth,
+  and whether to save the sensor-head temperature. `configure` writes the
+  `pm1xx:` block and the `power`/`temperature` fields for you.
+
+Then choose the saved file types and rotation. Only answers that differ from
+`defaults:` are written into the reader. Answering `n` to the first question
+saves the file with the reader disabled and prints what to edit by hand;
+nothing is acquired until a reader is enabled.
 
 Windows PowerShell:
 
@@ -304,7 +313,7 @@ reading lines, it asks the meter for each field `sample_rate_hz` times per secon
 | `pm1xx.sample_rate_hz` | Readings per second (default 10); the log warns if the meter cannot keep up |
 | `pm1xx.wavelength_nm` | Set on the meter when it connects; left out = keep the meter's setting |
 | `pm1xx.bandwidth` | `high` or `low`; left out = unchanged |
-| fields | `power` (W) and/or `temperature` (°C, saved only when the sensor head has a temperature sensor, otherwise `nan`). Without `sensors:`, one `power` field in a graph "Optical power" |
+| fields | names starting with `power` (W) and/or `temp` (°C, saved only when the sensor head has a temperature sensor, otherwise `nan`). Any letter case, and anything may follow: `Power2`, `POWER_laser1`, `Temp_head` (see [Common questions](#power-meters-how-must-the-fields-be-named)). Without `sensors:`, one `power` field in a graph "Optical power" |
 
 `delimiter`, `baudrate`, and `sample_line` do not apply to power meters.
 
@@ -320,8 +329,8 @@ On the Raspberry Pi and the Mac nothing extra is installed (libusb comes with th
 Python packages); `./dashboard.sh start` warns if a power-meter reader is enabled
 but no Thorlabs USB device is plugged in. On Windows, if the meter is not found,
 install the Thorlabs/NI-VISA driver and add `visa_backend: "@ivi"` to `pm1xx:`.
-`configure` asks the meter, rate, wavelength, and bandwidth for power-meter
-readers, and `selftest` checks them against a simulated PM103. A ready-to-copy
+`configure` sets up a power-meter reader when you answer `pm` to **Device
+type** (meter, rate, wavelength, bandwidth, temperature), and `selftest` checks them against a simulated PM103. A ready-to-copy
 file with only the meter is `examples/pm103-power-meter.yaml`.
 
 ### Applying a change
@@ -333,6 +342,173 @@ file with only the meter is `examples/pm103-power-meter.yaml`.
 ```
 
 Grafana shows the new dashboards within about 30 seconds.
+
+## Common questions and mistakes
+
+### Fields: curly braces, not square brackets
+
+| How a field is written | Valid? |
+|---|---|
+| `- {name: sens, unit: A}` (one line, **curly braces**; what `configure` writes) | yes |
+| `- name: sens` and `  unit: A` on the next line | yes, the same thing |
+| `- [name: sens, unit: A]` (**square brackets**) | no: `validate` says *"field 0 must be a mapping"* |
+
+Square brackets make a list, so `[name: sens, unit: A]` becomes two separate
+pieces instead of one field. Use them only where a setting is a list, such as
+`outputs: [csv, root]`. Indent YAML with spaces; a tab character used for
+indentation gives *"found character '\t' that cannot start any token"*
+(tab-separated device data is handled by `delimiter: tab`, not by the YAML).
+
+### Power meters: how must the fields be named?
+
+For a power meter, the **start of the field name** says what to ask the meter
+for:
+
+| Field name starts with (any letter case) | Reads | Examples |
+|---|---|---|
+| `power` | optical power, `MEAS:POW?`, in W | `power`, `Power2`, `POWER_laser1`, `power-ch3` |
+| `temp` | sensor-head temperature, `MEAS:TEMP?`, in °C | `temp`, `temperature`, `TEMP2`, `Temp_head` |
+
+Anything can follow `power` or `temp` to identify the value better; the name
+appears as written in the CSV/ROOT columns and in the Grafana legend. A name
+that does not start with one of them (`voltage`, `laser_power`) gives *"must
+start with power or temp"*. A serial device sends its numbers by itself, so its
+fields can have any name; a meter only answers what it is asked. Keep
+`unit: W` for power: the meter always answers in watts.
+
+The sensor name and its `title` also help to identify the meter:
+
+```yaml
+    sensors:
+      Laser1:                      # CSV column Laser1.Power_out, legend Laser1/Power_out
+        enabled: true
+        title: Laser 1 output      # graph title
+        channels: 2
+        fields:
+          - {name: Power_out, unit: W}
+          - {name: Temp_head, unit: C, plot: false}
+```
+
+### Power meters: how do I also get the sensor-head temperature?
+
+Add a field whose name starts with `temp` (such as `temperature`). One sensor is enough; use two sensors only if the
+temperature should get its own graph.
+
+One sensor, temperature saved to files only (what `configure` creates):
+
+```yaml
+    sensors:
+      PM103:
+        enabled: true
+        title: Optical power
+        channels: 2
+        fields:
+          - {name: power, unit: W}
+          - {name: temperature, unit: C, plot: false}   # in CSV/ROOT, not in Grafana
+```
+
+Two sensors, two graphs (power in W, temperature in °C):
+
+```yaml
+    sensors:
+      PM103:
+        enabled: true
+        title: Optical power
+        channels: 1
+        fields:
+          - {name: power, unit: W}
+      Head:
+        enabled: true
+        title: Sensor head temperature
+        channels: 1
+        fields:
+          - {name: temperature, unit: C}
+```
+
+Removing `plot: false` in the first form also sends the temperature to Grafana,
+but in the same graph as the power, where W and °C share one axis. The
+temperature only exists if the sensor head has a temperature sensor: the
+metadata file says `temperature_supported,yes` or `no`, and with `no` the
+values are saved as `nan`.
+
+### Power meters: what goes in `port`?
+
+`auto` (the only connected meter) or the meter's serial number, such as
+`M01286907`; never a `/dev/...` path. The reader also needs its `pm1xx:` block:
+in `configure`, answer `pm` to **Device type**. Without the block the serial
+number is taken as a serial port, and `validate` says *"port 'M01286907' is not a
+serial port … the reader needs a pm1xx: block"*.
+
+### `validate` and `selftest` pass, but `start` fails or no data arrives
+
+`validate` and `selftest` check the file and the outputs without opening any
+port or meter. Problems with the device itself appear at `start` and in
+`./dashboard.sh logs`: a serial port that does not exist (*"Configured serial
+port does not exist"*), missing permissions (add your user to `dialout` and log
+in again), `[IGNORED]` lines (the values do not match the fields or the
+separator), or `[METER ERROR]` / a warning that no Thorlabs USB device is
+connected.
+
+### "sensor config has no enabled fields"
+
+Every sensor needs `enabled: true`; a sensor without it is treated as disabled.
+The same message appears when every field of the reader has `skip: true`.
+
+### "declares 3 channels but defines 2 fields"
+
+`channels:` must equal the number of fields listed under that sensor. It can
+also be left out; it is only a check.
+
+### "sample_line has 1 values; expected 2 (delimiter '\t')"
+
+`sample_line` must use the reader's separator. With `delimiter: tab`, write the
+tabs as `\t` inside double quotes: `sample_line: "1.0\t2.0"`. `configure`
+rewrites it when you change the separator. `sample_line` is only used by
+`validate` and `selftest`; it is never sent to the device or stored.
+
+### I changed `readers.yaml`, but nothing changed
+
+The readers read the file only when they start. Run `./dashboard.sh validate`,
+then `./dashboard.sh resetscripts`; Grafana shows the rebuilt dashboards within
+about 30 seconds.
+
+### Old or duplicated channels appear in Grafana
+
+A channel is identified by its `setup`, sensor, and field names. Renaming a
+field or moving it to another sensor starts a new channel; the old one keeps
+its past data. The generated graphs show only the channels in `readers.yaml`,
+so the old ones disappear from the dashboards after `resetscripts` (their data
+stays in InfluxDB until the retention period ends and can be seen in Grafana's
+**Explore**). To hide or drop a value, use `plot: false` or `skip: true`
+instead of renaming or moving it; to regroup graphs, use `title`.
+
+### My changes in Grafana disappeared
+
+The dashboards are rebuilt from `readers.yaml` on `start`, `startservices`, and
+`resetscripts`. Use **Save dashboard → Save as** to keep your own copy.
+
+### Several devices, several graphs, several dashboards
+
+- **Reader** = one device: one serial port or one power meter. A new device is a
+  new reader.
+- **Sensor** = a group of values inside one reader; each sensor is one graph.
+  To split one serial line into more graphs, split it into more sensors (each a
+  run of consecutive values). Sensors with the same `title` share one graph.
+- **`dashboard:`** puts a reader on a dashboard of that name; readers without it
+  go to Serial Sensor Overview.
+
+### A disabled sensor still needs its values in the line
+
+A sensor with `enabled: false` (or a field with `skip: true`) is not saved or
+plotted, but its values must still be in the serial line: the reader counts
+every field of every sensor. Remove the sensor if the device no longer sends
+those values.
+
+### Short spikes disappear when I zoom out
+
+Over long time ranges each point of a graph is the last value of a time window,
+so a short spike inside a window is not drawn. Zoom in to that time, or look at
+the full data in the CSV/ROOT files or in Grafana's **Explore**.
 
 ## Daily commands
 

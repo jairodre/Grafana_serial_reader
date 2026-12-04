@@ -102,6 +102,22 @@ class MeterTests(unittest.TestCase):
         self.assertFalse(pm1xx.sensor_has_temperature("S120C,1,date,1,18,1"))
         self.assertFalse(pm1xx.sensor_has_temperature("S120C"))
 
+    def test_field_names_choose_the_quantity(self) -> None:
+        for name in ("power", "Power", "POWER2", "power_laser1", "PowerLaser"):
+            self.assertEqual(pm1xx.quantity_of(name), "power", name)
+        for name in ("temp", "TEMP2", "Temperature", "temperature_head", "Temp-1"):
+            self.assertEqual(pm1xx.quantity_of(name), "temperature", name)
+        for name in ("voltage", "laser_power", "PM103", "", None):
+            self.assertIsNone(pm1xx.quantity_of(name), name)
+
+    def test_read_with_custom_field_names(self) -> None:
+        device = meter()
+        device.connect()
+        self.assertGreater(device.read("Power_laser1"), 0)
+        self.assertTrue(math.isfinite(device.read("TEMP_head")))
+        with self.assertRaisesRegex(ValueError, "Unknown power-meter quantity"):
+            device.read("voltage")
+
     def test_read_requires_connection(self) -> None:
         with self.assertRaisesRegex(ConnectionError, "not connected"):
             meter().read("power")

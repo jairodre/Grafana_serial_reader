@@ -307,8 +307,15 @@ class PowerMeterReaderTests(unittest.TestCase):
 
     def test_only_power_and_temperature_fields(self) -> None:
         self.config.write_text(METER_YAML.replace("name: temperature", "name: voltage"), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "must be named power or temperature"):
+        with self.assertRaisesRegex(ValueError, "must start with power or temp"):
             reader.load_layout(self.config, "laser")
+
+    def test_custom_field_names_after_power_or_temp(self) -> None:
+        text = (METER_YAML.replace("name: power", "name: Power_laser1")
+                .replace("name: temperature", "name: TEMP2"))
+        self.config.write_text(text, encoding="utf-8")
+        channels, _ = reader.load_layout(self.config, "laser")
+        self.assertEqual([c.display_name for c in channels], ["PM103.Power_laser1", "PM103.TEMP2"])
 
     def test_self_test_writes_metadata_file(self) -> None:
         args = reader.build_parser().parse_args(

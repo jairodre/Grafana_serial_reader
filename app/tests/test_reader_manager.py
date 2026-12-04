@@ -336,7 +336,7 @@ class ReaderManagerTests(unittest.TestCase):
 
     def test_configure_new_separator_rewrites_sample_line(self) -> None:
         # enable, port, baud, separator=tab, keep fields, outputs, csv rot, root rot, basename
-        data, output = self.configure_with(["y", "", "", "tab", "", "", "", "", ""])
+        data, output = self.configure_with(["y", "", "", "", "tab", "", "", "", "", ""])
         reader_config = data["readers"]["device1"]
         self.assertEqual(reader_config["delimiter"], "tab")
         self.assertEqual(reader_config["sample_line"], "1.0\t2.0\t3.0\t4.0")
@@ -344,7 +344,7 @@ class ReaderManagerTests(unittest.TestCase):
 
     def test_configure_pasted_line_creates_generic_fields(self) -> None:
         data, output = self.configure_with(
-            ["y", "2", "9600", "tab", "1.0\t2.5\t3\t4\t5\t6.25", "", "", "", "", ""],
+            ["y", "", "2", "9600", "tab", "1.0\t2.5\t3\t4\t5\t6.25", "", "", "", "", ""],
             ports=["/dev/ttyACM0", "/dev/ttyUSB0"],
         )
         reader_config = data["readers"]["device1"]
@@ -357,7 +357,7 @@ class ReaderManagerTests(unittest.TestCase):
 
     def test_configure_rejects_line_split_by_wrong_separator(self) -> None:
         # comma separator kept; a tab line is refused, then a matching comma line is accepted
-        data, output = self.configure_with(["y", "", "", "", "1\t2\t3\t4", "5,6,7,8", "", "", "", ""])
+        data, output = self.configure_with(["y", "", "", "", "", "1\t2\t3\t4", "5,6,7,8", "", "", "", ""])
         self.assertIn("Not every value is a number", output)
         self.assertEqual(data["readers"]["device1"]["sample_line"], "5,6,7,8")
 
@@ -405,7 +405,7 @@ class ReaderManagerTests(unittest.TestCase):
         check({"m": {"enabled": True, "pm1xx": {"bandwidth": "mid"}}}, "bandwidth must be high or low")
         check({"m": {"enabled": True, "pm1xx": {},
                      "sensors": {"S": {"enabled": True, "fields": [{"name": "voltage"}]}}}},
-              "must be named power or temperature")
+              "must start with power or temp")
         check({"a": {"enabled": True, "pm1xx": {}},
                "b": {"enabled": True, "pm1xx": {}, "output_basename": "b"}},
               "set port: to each meter's serial number")
@@ -418,12 +418,83 @@ class ReaderManagerTests(unittest.TestCase):
             path = Path(temp) / "config" / "readers.yaml"
             path.parent.mkdir()
             path.write_text(yaml.safe_dump({"readers": {"laser": {"enabled": False, "pm1xx": {}}}}))
-            answers = ["y", "P0044739", "20", "1550", "low", "", "", "", ""]
+            answers = ["y", "", "P0044739", "20", "1550", "low", "", "", "", "", ""]
             with patch("builtins.input", side_effect=answers), redirect_stdout(io.StringIO()):
                 manager.configure(path, [])
             saved = yaml.safe_load(path.read_text())["readers"]["laser"]
         self.assertEqual(saved["port"], "P0044739")
         self.assertEqual(saved["pm1xx"], {"sample_rate_hz": 20, "wavelength_nm": 1550, "bandwidth": "low"})
+
+    def test_configure_keeps_custom_power_meter_names(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "config" / "readers.yaml"
+            path.parent.mkdir()
+            reader_entry = {"enabled": True, "port": "auto", "pm1xx": {},
+                            "sensors": {"Laser1": {"enabled": True, "title": "Laser 1",
+                                                   "fields": [{"name": "Power_laser1", "unit": "W"}]}}}
+            path.write_text(yaml.safe_dump({"readers": {"laser": reader_entry}}))
+            # keep enabled, keep pm, meter, Hz, nm, bandwidth, add temperature, outputs, csv, root, basename
+            answers = ["y", "", "", "", "", "", "y", "", "", "", ""]
+            with patch("builtins.input", side_effect=answers), redirect_stdout(io.StringIO()):
+                manager.configure(path, [])
+            sensors = yaml.safe_load(path.read_text())["readers"]["laser"]["sensors"]
+            self.assertEqual(list(sensors), ["Laser1"])
+            self.assertEqual([f["name"] for f in sensors["Laser1"]["fields"]], ["Power_laser1", "temperature"])
+
+            answers[6] = "n"
+            with patch("builtins.input", side_effect=answers), redirect_stdout(io.StringIO()):
+                manager.configure(path, [])
+            sensors = yaml.safe_load(path.read_text())["readers"]["laser"]["sensors"]
+            self.assertEqual([f["name"] for f in sensors["Laser1"]["fields"]], ["Power_laser1"])
+
+    def test_configure_turns_starter_into_power_meter(self) -> None:
+        # enable, device type pm, meter, Hz, nm, bandwidth, temperature, outputs, csv h, root h, basename
+        data, output = self.configure_with(
+            ["y", "pm", "M01286907", "10", "1470", "high", "y", "", "48", "96", "pmsensor_data"]
+        )
+        saved = data["readers"]["device1"]
+        self.assertEqual(saved["port"], "M01286907")
+        self.assertEqual(saved["pm1xx"], {"sample_rate_hz": 10, "wavelength_nm": 1470, "bandwidth": "high"})
+        for key in ("sample_line", "delimiter", "baudrate", "outputs"):
+            self.assertNotIn(key, saved)
+        self.assertEqual((saved["csv_rotate_hours"], saved["root_rotate_hours"]), (48, 96))
+        fields = saved["sensors"]["PM103"]["fields"]
+        self.assertEqual(fields, [{"name": "power", "unit": "W"},
+                                  {"name": "temperature", "unit": "C", "plot": False}])
+        self.assertEqual(list(saved)[-1], "sensors")
+        self.assertIn("Saved and validated", output)
+
+    def test_configure_writes_only_changed_settings_in_order(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "config" / "readers.yaml"
+            path.parent.mkdir()
+            path.write_text((ROOT / "examples" / "readers.starter.yaml").read_text(encoding="utf-8"))
+            answers = ["y", "", "", "115200", "tab", "1\t2\t3\t4", "csv,root", "24", "", ""]
+            with patch("builtins.input", side_effect=answers), redirect_stdout(io.StringIO()):
+                manager.configure(path, [])
+            text = path.read_text(encoding="utf-8")
+        saved = yaml.safe_load(text)["readers"]["device1"]
+        for key in ("baudrate", "outputs", "csv_rotate_hours"):
+            self.assertNotIn(key, saved)
+        keys = list(saved)
+        self.assertEqual(keys.index("delimiter"), keys.index("sample_line") + 1)
+        self.assertEqual(keys[-1], "sensors")
+        self.assertIn("outputs: [csv, root]", text)
+        self.assertIn("          - {name: CH1}", text)
+
+    def test_power_meter_serial_number_as_serial_port_is_explained(self) -> None:
+        layout = {"readers": {"device1": {**reader("M01286907"), "sample_line": "1"}}}
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "readers.yaml"
+            path.write_text(yaml.safe_dump(layout), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "not a serial port.*pm1xx.*answer pm"):
+                manager.load_specs(path, ROOT)
 
     def test_sensor_title_must_be_text(self) -> None:
         layout = {**reader("COM9"), "sensors": {"S": {"enabled": True, "title": "", "fields": [{"name": "a"}]}}}

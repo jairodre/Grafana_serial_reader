@@ -784,16 +784,26 @@ has one generic reader, `device1`, with four fields and `enabled: false`.
 | Question | What it does |
 |---|---|
 | `Enable reader 'device1'?` | `y` continues; `n` saves the file with the reader disabled and prints what to edit by hand (no error) |
-| `Port`, `Baudrate` | Pick a listed port by number or type one |
+| `Device type` | `serial` (default) asks the questions below; `pm` makes it a Thorlabs power-meter reader: it adds the `pm1xx:` block, removes `sample_line`/`delimiter`/`baudrate`, and asks the meter (`auto` or serial number), readings per second, wavelength, bandwidth, and whether to save the sensor-head temperature, then writes the `power`/`temperature` fields |
+| `Port`, `Baudrate` | Serial only. Pick a listed port by number or type one |
 | `Separator between values` | `comma`, `tab`, `semicolon`, `space`, or `auto`; the example `sample_line` is rewritten with the new separator so validation keeps passing |
 | `Paste one line exactly as your device sends it` | Enter keeps the fields. A pasted line becomes `sample_line` when its value count matches the fields; otherwise `configure` offers to replace the fields with that many generic ones (`CH1` … `CHn`). A line that is not all numbers with the chosen separator is refused and asked again |
 | `Saved files`, rotation hours, `Output basename` | Local CSV/ROOT output |
 
-You never enter a channel count: it comes from the fields or from the pasted
-line. Use an editor afterwards to rename fields, add units, split them into
-sensors for separate graphs, or set `plot`/`skip`/`title`/`dashboard`.
-`configure` rewrites `readers.yaml` and drops its comments; `examples/` keeps
-commented references:
+You never enter a channel count: it comes from the fields, the pasted line, or
+the power-meter answers. Use an editor afterwards to rename fields, add units,
+split them into sensors for separate graphs, or set `plot`/`skip`/`title`/`dashboard`.
+
+When `configure` saves, a reader keeps only the settings that differ from
+`defaults:` (an answer equal to the default is not written), its settings follow
+a fixed order (`enabled`, `port`, … `sample_line`, `delimiter`, `pm1xx`,
+`outputs`, rotations, and `sensors` last), and short lists are written on one
+line (`outputs: [csv, root]`, `- {name: CH1}`). `configure` rewrites
+`readers.yaml` and drops its comments; `examples/` keeps commented references.
+
+`validate` stops a serial reader whose `port` is not a `/dev/...` path or `COMn`,
+with a hint: a Thorlabs meter's serial number used as a serial port means the
+reader is missing its `pm1xx:` block.
 
 ```bash
 nano config/readers.yaml
@@ -822,7 +832,7 @@ its own process or container, its own section in Grafana, its own files.
 | `pm1xx.wavelength_nm` | Sent as `SENSE:CORR:WAV` when the meter connects; omitted = keep the meter's setting |
 | `pm1xx.bandwidth` | `high` or `low`, sent with the same command fallbacks as pm1xx_datalogger; omitted = unchanged |
 | `pm1xx.visa_backend` | pyvisa backend, default `@py` (pyvisa-py); `@ivi` uses an installed NI-VISA |
-| fields | named `power` (`MEAS:POW?`, W) and/or `temperature` (`MEAS:TEMP?`, °C, only when the sensor head reports a temperature sensor; otherwise saved as `nan` and not sent to Grafana); default: one `power` field |
+| fields | names starting with `power` (`MEAS:POW?`, W) and/or `temp` (`MEAS:TEMP?`, °C, only when the sensor head reports a temperature sensor; otherwise saved as `nan` and not sent to Grafana); letter case is ignored and anything may follow, e.g. `Power2`, `POWER_laser1`, `temperature`, `Temp_head`; default: one `power` field |
 
 `delimiter`, `baudrate`, `device_reset_seconds`, and `sample_line` are not used.
 The meter is identified with `*IDN?`; `SYST:SENS:IDN?` gives the sensor head and
@@ -844,8 +854,8 @@ On Linux/Raspberry Pi the reader container gets `/dev/bus/usb` and the rule
 meter is found again. pyvisa-py detaches the kernel `usbtmc` driver itself, and
 `libusb-package` supplies libusb, so nothing is installed on the host. `start`
 prints a warning when a power-meter reader is enabled but no Thorlabs USB device
-(vendor `1313`) is present. `configure` asks the meter (auto or serial), rate,
-wavelength, and bandwidth for power-meter readers. `selftest` uses a simulated
+(vendor `1313`) is present. `configure` sets up a power-meter reader when you answer `pm` to `Device type`
+(meter, rate, wavelength, bandwidth, temperature). `selftest` uses a simulated
 PM103; `reader.py --simulate-meter` runs the full reader against it.
 
 ---

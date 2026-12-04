@@ -62,6 +62,26 @@ generated files in `app/runtime/`; `.gitignore` added; scaffold helpers removed)
 - Not run here: real `docker compose` (path resolution checked against the
   Docker documentation), `dashboard.ps1`, and the packaging scripts.
 
+## 2026-12-03 update: `configure` device type and tidy `readers.yaml`
+
+Found on the Raspberry Pi: `configure` could only set up serial readers, so the
+PM103's serial number entered as "Port" made a serial reader without `pm1xx:`;
+`validate`/`selftest` passed and `start` stopped with "Configured serial port does
+not exist: M01286907".
+
+- `configure` now asks `Device type: serial or pm`. `pm` adds the `pm1xx:` block,
+  removes `sample_line`/`delimiter`/`baudrate`, asks meter, rate, wavelength,
+  bandwidth, and temperature, and writes the `power`/`temperature` fields.
+- Only answers that differ from `defaults:` are written; settings are written in
+  a fixed order (`delimiter` right after `sample_line`, `sensors` last) with short
+  lists on one line.
+- `validate` rejects a serial reader whose port is not `/dev/...` or `COMn` and
+  points to `pm`.
+- Reproduced the Pi session on a copy of the starter: answering `pm` gives a
+  power-meter reader that validates; the old file now fails `validate` with the
+  hint. 24 manager tests pass (3 new; existing `configure` tests updated for the
+  new question).
+
 ## 2026-12-03 update: reader program renamed, README example with a power meter
 
 - `app/reader/serial_reader.py` is now `app/reader/reader.py` (it reads serial

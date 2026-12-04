@@ -216,10 +216,9 @@ def validate_sensor_config(data: dict[str, Any], reader_name: str) -> None:
         pm1xx = load_pm1xx()
         pm1xx.parse_settings(data.get("pm1xx"), reader_name)
         for field_name, dtype in saved:
-            if field_name not in pm1xx.QUANTITIES:
+            if pm1xx.quantity_of(field_name) is None:
                 raise ValueError(
-                    f"Reader '{reader_name}' power-meter field '{field_name}' must be named "
-                    + " or ".join(sorted(pm1xx.QUANTITIES))
+                    f"Reader '{reader_name}' power-meter field '{field_name}' {pm1xx.FIELD_NAME_RULE}"
                 )
             if dtype != "float":
                 raise ValueError(
@@ -305,6 +304,12 @@ def load_specs(
         )
         if not spec.port:
             raise ValueError(f"Reader '{name}' has no port")
+        if spec.kind == "serial" and not looks_like_serial_port(spec.port):
+            raise ValueError(
+                f"Reader '{name}' port '{spec.port}' is not a serial port (/dev/... or COMn). "
+                "If it is a Thorlabs power meter's serial number, the reader needs a pm1xx: "
+                "block: run configure and answer pm to 'Device type'"
+            )
         if not spec.setup.strip():
             raise ValueError(f"Reader '{name}' has an empty setup")
         if not spec.measurement.strip():
@@ -530,6 +535,203 @@ def configure_power_meter(raw: dict[str, Any], effective: dict[str, Any]) -> Non
     pm1xx.parse_settings(block)
     raw["pm1xx"] = block
 
+    sensors = raw.get("sensors") if isinstance(raw.get("sensors"), dict) else {}
+    names = [
+        field.get("name")
+        for sensor in sensors.values() if isinstance(sensor, dict)
+        for field in sensor.get("fields") or [] if isinstance(field, dict)
+    ]
+    kinds = [pm1xx.quantity_of(name) for name in names]
+    valid = bool(names) and None not in kinds
+    has_temperature = valid and "temperature" in kinds
+    answer = input(
+        f"  Also save the sensor-head temperature (files only)? [{'Y/n' if has_temperature else 'y/N'}]: "
+    ).strip().lower()
+    want_temperature = has_temperature if not answer else answer in {"y", "yes"}
+    if not valid:
+        fields = [{"name": "power", "unit": "W"}]
+        if want_temperature:
+            fields.append({"name": "temperature", "unit": "C", "plot": False})
+        raw["sensors"] = {
+            "PM103": {"enabled": True, "title": "Optical power", "channels": len(fields), "fields": fields}
+        }
+    elif want_temperature and not has_temperature:
+        # Keep the user's own field names; add temperature to the first sensor.
+        sensor = next(s for s in sensors.values() if isinstance(s, dict))
+        sensor["fields"] = list(sensor.get("fields") or []) + [
+            {"name": "temperature", "unit": "C", "plot": False}
+        ]
+        if "channels" in sensor:
+            sensor["channels"] = len(sensor["fields"])
+    elif has_temperature and not want_temperature:
+        for name in list(sensors):
+            sensor = sensors[name]
+            if not isinstance(sensor, dict):
+                continue
+            sensor["fields"] = [
+                f for f in sensor.get("fields") or []
+                if not (isinstance(f, dict) and pm1xx.quantity_of(f.get("name")) == "temperature")
+            ]
+            if not sensor["fields"]:
+                del sensors[name]
+            elif "channels" in sensor:
+                sensor["channels"] = len(sensor["fields"])
+        if not sensors:
+            raw["sensors"] = pm1xx.default_sensors()
+
+
+# Values used when neither the reader nor `defaults:` sets them.
+BUILTIN_DEFAULTS: dict[str, Any] = {
+    "baudrate": 115200,
+    "delimiter": "comma",
+    "outputs": ["csv", "root"],
+    "csv_rotate_hours": 24,
+    "root_rotate_hours": 24,
+    "root_batch_size": 64,
+    "device_reset_seconds": 2,
+    "measurement": "arduino_data",
+}
+# Order of reader settings when configure writes readers.yaml; sensors always last.
+READER_KEY_ORDER = (
+    "enabled", "port", "baudrate", "output_basename", "setup", "dashboard", "measurement",
+    "sample_line", "delimiter", "pm1xx", "outputs", "csv_rotate_hours", "root_rotate_hours",
+    "root_batch_size", "device_reset_seconds",
+)
+SERIAL_ONLY_KEYS = ("sample_line", "delimiter", "baudrate", "device_reset_seconds")
+
+
+def same_setting(key: str, left: Any, right: Any) -> bool:
+    try:
+        if key == "outputs":
+            return normalize_outputs(left) == normalize_outputs(right)
+        if key == "delimiter":
+            return resolve_delimiter(left) == resolve_delimiter(right)
+        if key in {"baudrate", "csv_rotate_hours", "root_rotate_hours", "root_batch_size",
+                   "device_reset_seconds"}:
+            return float(left) == float(right)
+    except (TypeError, ValueError):
+        return False
+    return left == right
+
+
+def drop_default_values(raw: dict[str, Any], defaults: dict[str, Any]) -> None:
+    """Remove reader settings that only repeat `defaults:` (or the built-in default)."""
+    for key, builtin in BUILTIN_DEFAULTS.items():
+        if key in raw and same_setting(key, raw[key], defaults.get(key, builtin)):
+            del raw[key]
+
+
+def ordered_reader(raw: dict[str, Any]) -> dict[str, Any]:
+    """Reader settings in a fixed, readable order; unknown keys keep their place before sensors."""
+    ordered = {key: raw[key] for key in READER_KEY_ORDER if key in raw}
+    ordered.update({key: value for key, value in raw.items() if key not in ordered and key != "sensors"})
+    if "sensors" in raw:
+        ordered["sensors"] = raw["sensors"]
+    return ordered
+
+
+class _FlowList(list):
+    pass
+
+
+class _FlowMap(dict):
+    pass
+
+
+class ConfigDumper(yaml.SafeDumper):
+    """Writes readers.yaml like the examples: `outputs: [csv, root]`, `- {name: CH1}`,
+    and list items indented under their key."""
+
+    def increase_indent(self, flow: bool = False, indentless: bool = False) -> Any:
+        return super().increase_indent(flow, False)
+
+
+ConfigDumper.add_representer(
+    _FlowList, lambda dumper, value: dumper.represent_sequence("tag:yaml.org,2002:seq", value, flow_style=True)
+)
+ConfigDumper.add_representer(
+    _FlowMap, lambda dumper, value: dumper.represent_mapping("tag:yaml.org,2002:map", value, flow_style=True)
+)
+
+
+def styled_config(data: dict[str, Any]) -> dict[str, Any]:
+    """Mark the short lists and field mappings that are written on one line."""
+    def style_section(section: dict[str, Any]) -> dict[str, Any]:
+        section = dict(section)
+        if isinstance(section.get("outputs"), list):
+            section["outputs"] = _FlowList(section["outputs"])
+        sensors = section.get("sensors")
+        if isinstance(sensors, dict):
+            section["sensors"] = {
+                name: (
+                    {**sensor, "fields": [
+                        _FlowMap(field) if isinstance(field, dict) else field
+                        for field in sensor.get("fields", [])
+                    ]} if isinstance(sensor, dict) and isinstance(sensor.get("fields"), list) else sensor
+                )
+                for name, sensor in sensors.items()
+            }
+        return section
+
+    styled = dict(data)
+    if isinstance(styled.get("defaults"), dict):
+        styled["defaults"] = style_section(styled["defaults"])
+    styled["readers"] = {
+        name: style_section(raw) if isinstance(raw, dict) else raw
+        for name, raw in data["readers"].items()
+    }
+    return styled
+
+
+def dump_config(data: dict[str, Any], stream: Any) -> None:
+    yaml.dump(styled_config(data), stream, Dumper=ConfigDumper, sort_keys=False,
+              default_flow_style=False, allow_unicode=True, width=100)
+
+
+def looks_like_serial_port(port: str) -> bool:
+    return port.startswith("/") or bool(re.fullmatch(r"COM\d+", port, re.IGNORECASE))
+
+
+def ask_device_type(effective: dict[str, Any]) -> str:
+    current = "pm" if is_power_meter(effective) else "serial"
+    while True:
+        answer = input(
+            "  Device type: serial (values sent on a serial port) or pm (Thorlabs power "
+            f"meter on USB) [{current}]: "
+        ).strip().lower()
+        if not answer:
+            return current
+        if answer in {"pm", "pm1xx", "meter", "power", "power meter", "powermeter", "thorlabs"}:
+            return "pm"
+        if answer in {"serial", "s"}:
+            return "serial"
+        print("  Please answer serial or pm.")
+
+
+def make_power_meter(raw: dict[str, Any]) -> None:
+    """Turn a reader into a power-meter reader: pm1xx block, no serial-only settings."""
+    for key in SERIAL_ONLY_KEYS:
+        raw.pop(key, None)
+    raw.setdefault("pm1xx", {})
+    if looks_like_serial_port(str(raw.get("port", ""))):
+        raw["port"] = "auto"
+
+
+def make_serial(raw: dict[str, Any]) -> None:
+    """Turn a power-meter reader back into a serial reader."""
+    raw.pop("pm1xx", None)
+    if not looks_like_serial_port(str(raw.get("port", ""))):
+        raw["port"] = "/dev/ttyACM0"
+    fields = [
+        field.get("name")
+        for sensor in (raw.get("sensors") or {}).values() if isinstance(sensor, dict)
+        for field in sensor.get("fields") or [] if isinstance(field, dict)
+    ]
+    if not fields or all(
+        str(name or "").strip().lower().startswith(("power", "temp")) for name in fields
+    ):
+        raw["sensors"] = {"Sensor1": {"enabled": True, "channels": 1, "fields": [{"name": "CH1"}]}}
+
 
 NO_READER_WARNING = """
 WARNING: no reader is enabled, so nothing will be acquired.
@@ -561,10 +763,12 @@ def configure(path: Path, available_ports: list[str]) -> None:
         raw["enabled"] = enabled
         if not enabled:
             continue
-        if is_power_meter(effective):
-            configure_power_meter(raw, effective)
+        if ask_device_type(effective) == "pm":
+            make_power_meter(raw)
+            configure_power_meter(raw, reader_config(defaults, raw))
         else:
-            configure_serial(raw, effective, defaults, available_ports)
+            make_serial(raw)
+            configure_serial(raw, reader_config(defaults, raw), defaults, available_ports)
 
         current_outputs = ",".join(
             normalize_outputs(effective.get("outputs", ["csv", "root"]))
@@ -580,23 +784,27 @@ def configure(path: Path, available_ports: list[str]) -> None:
                 f"  CSV rotation hours; 0 disables [{current_csv_rotation}]: "
             ).strip()
             if answer:
-                raw["csv_rotate_hours"] = float(answer)
+                raw["csv_rotate_hours"] = _number(answer)
         if "root" in selected_outputs:
             current_root_rotation = effective.get("root_rotate_hours", legacy_rotate)
             answer = input(
                 f"  ROOT rotation hours; 0 disables [{current_root_rotation}]: "
             ).strip()
             if answer:
-                raw["root_rotate_hours"] = float(answer)
+                raw["root_rotate_hours"] = _number(answer)
         answer = input(
             f"  Output basename [{effective.get('output_basename', name)}]: "
         ).strip()
         if answer:
             raw["output_basename"] = validate_output_basename(answer, str(name))
+    for name, raw in list(readers.items()):
+        if isinstance(raw, dict):
+            drop_default_values(raw, defaults)
+            readers[name] = ordered_reader(raw)
     temporary = path.with_name(path.name + ".tmp")
     try:
         with temporary.open("w", encoding="utf-8") as stream:
-            yaml.safe_dump(data, stream, sort_keys=False, default_flow_style=False)
+            dump_config(data, stream)
         specs = load_specs(temporary, path.parent.parent, allow_none_enabled=True)
         validate_specs(specs, check_ports=False)
         temporary.replace(path)
