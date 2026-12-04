@@ -833,6 +833,8 @@ its own process or container, its own section in Grafana, its own files.
 | `pm1xx.bandwidth` | `high` or `low`, sent with the same command fallbacks as pm1xx_datalogger; omitted = unchanged |
 | `pm1xx.visa_backend` | pyvisa backend, default `@py` (pyvisa-py); `@ivi` uses an installed NI-VISA |
 | fields | names starting with `power` (`MEAS:POW?`, W) and/or `temp` (`MEAS:TEMP?`, °C, only when the sensor head reports a temperature sensor; otherwise saved as `nan` and not sent to Grafana); letter case is ignored and anything may follow, e.g. `Power2`, `POWER_laser1`, `temperature`, `Temp_head`; default: one `power` field |
+| stop / Local | On stop (SIGTERM in Docker, stop file on macOS/Windows), the reader returns the meter to Local before closing it: `control_ren(deassert_gtl)`, or on PyVISA-py 0.8.1 (no USB `control_ren`) the USBTMC/USB488 class requests GO_TO_LOCAL and REN_CONTROL on the open transport, as in UV_calibration_v1 `pm1xx_acquisition.py`. Discovery does the same after `*IDN?`. Meter services get `stop_grace_period: 30s`. A failed handoff (meter unplugged) prints a warning and still closes |
+| power `unit` | `W` (default), `mW`, `uW`/`µW`, `nW`, `pW`. CSV/ROOT files, ROOT metadata, and the InfluxDB `unit` tag always hold W; any other unit is applied only in the generated dashboard query (`map()` multiplying by 1e3–1e12 after `aggregateWindow`/`last`) and as a fixed Grafana suffix. `W` uses Grafana's `watt` unit, which picks the prefix automatically. The data metadata file adds `grafana_display_units` when a unit other than W is shown |
 
 `delimiter`, `baudrate`, `device_reset_seconds`, and `sample_line` are not used.
 The meter is identified with `*IDN?`; `SYST:SENS:IDN?` gives the sensor head and

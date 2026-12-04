@@ -110,6 +110,16 @@ class MeterTests(unittest.TestCase):
         for name in ("voltage", "laser_power", "PM103", "", None):
             self.assertIsNone(pm1xx.quantity_of(name), name)
 
+    def test_power_units(self) -> None:
+        self.assertEqual(pm1xx.power_unit(""), ("W", 1.0))
+        self.assertEqual(pm1xx.power_unit("mW"), ("mW", 1e3))
+        for unit in ("uW", "µW", "\u03bcW"):
+            self.assertEqual(pm1xx.power_unit(unit), ("µW", 1e6))
+        self.assertEqual(pm1xx.power_unit("pW"), ("pW", 1e12))
+        for unit in ("kW", "MW", "dBm", "A"):
+            with self.assertRaisesRegex(ValueError, "power unit must be one of"):
+                pm1xx.power_unit(unit)
+
     def test_read_with_custom_field_names(self) -> None:
         device = meter()
         device.connect()
@@ -117,6 +127,31 @@ class MeterTests(unittest.TestCase):
         self.assertTrue(math.isfinite(device.read("TEMP_head")))
         with self.assertRaisesRegex(ValueError, "Unknown power-meter quantity"):
             device.read("voltage")
+
+    def test_close_returns_meter_to_local(self) -> None:
+        device = meter()
+        device.connect()
+        commands = device._rm.state.commands
+        # discovery opened the meter for *IDN? and gave it back before the real session
+        self.assertIn("<REN deassert_gtl>", commands[: commands.index("*IDN?") + 2])
+        self.assertTrue(device.close())
+        self.assertEqual(commands[-1], "<REN deassert_gtl>")
+        self.assertFalse(device.close())  # nothing open any more
+
+    def test_failed_local_handoff_still_closes(self) -> None:
+        warnings: list[str] = []
+        device = pm1xx.Pm1xxMeter("auto", pm1xx.Pm1xxSettings(10.0, None, None, "@py"),
+                                  lambda backend: pm1xx.SimulatedResourceManager(),
+                                  on_warning=warnings.append)
+        device.connect()
+        closed: list[bool] = []
+        device._inst.control_ren = lambda mode: (_ for _ in ()).throw(OSError("unplugged"))
+        device._inst.close = lambda: closed.append(True)
+        self.assertFalse(device.close())
+        self.assertEqual(closed, [True])
+        self.assertIn("Could not return USB0::0x1313::0x8078::P0000001::INSTR to Local: unplugged", warnings[0])
+        with self.assertRaisesRegex(ConnectionError, "not connected"):
+            device.read("power")
 
     def test_read_requires_connection(self) -> None:
         with self.assertRaisesRegex(ConnectionError, "not connected"):

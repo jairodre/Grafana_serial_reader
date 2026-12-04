@@ -313,7 +313,7 @@ reading lines, it asks the meter for each field `sample_rate_hz` times per secon
 | `pm1xx.sample_rate_hz` | Readings per second (default 10); the log warns if the meter cannot keep up |
 | `pm1xx.wavelength_nm` | Set on the meter when it connects; left out = keep the meter's setting |
 | `pm1xx.bandwidth` | `high` or `low`; left out = unchanged |
-| fields | names starting with `power` (W) and/or `temp` (°C, saved only when the sensor head has a temperature sensor, otherwise `nan`). Any letter case, and anything may follow: `Power2`, `POWER_laser1`, `Temp_head` (see [Common questions](#power-meters-how-must-the-fields-be-named)). Without `sensors:`, one `power` field in a graph "Optical power" |
+| fields | names starting with `power` (W) and/or `temp` (°C, saved only when the sensor head has a temperature sensor, otherwise `nan`). Any letter case, and anything may follow: `Power2`, `POWER_laser1`, `Temp_head` (see [Common questions](#power-meters-how-must-the-fields-be-named)). Power is always stored in W; `unit: mW`, `uW`, `nW` or `pW` converts it only in Grafana (see [W, mW, µW](#power-meters-w-mw-µw-nw)). Without `sensors:`, one `power` field in a graph "Optical power" |
 
 `delimiter`, `baudrate`, and `sample_line` do not apply to power meters.
 
@@ -373,8 +373,26 @@ Anything can follow `power` or `temp` to identify the value better; the name
 appears as written in the CSV/ROOT columns and in the Grafana legend. A name
 that does not start with one of them (`voltage`, `laser_power`) gives *"must
 start with power or temp"*. A serial device sends its numbers by itself, so its
-fields can have any name; a meter only answers what it is asked. Keep
-`unit: W` for power: the meter always answers in watts.
+fields can have any name; a meter only answers what it is asked.
+
+### Power meters: W, mW, µW, nW?
+
+The meter always measures in watts, and the CSV/ROOT files and InfluxDB always
+store watts (like the pm1xx_datalogger files). The `unit` of a power field only
+chooses what **Grafana shows**:
+
+| `unit:` of a power field | Grafana shows | Files and InfluxDB |
+|---|---|---|
+| `W` (default) | Grafana picks the prefix: `3.2 pW`, `520 nW`, `1.4 µW`, `2.1 mW` | W |
+| `mW`, `uW` (or `µW`), `nW`, `pW` | always that unit: 2.1 mW with `uW` is `2100 µW` | W |
+
+The conversion is done in the dashboard query, so changing the unit only needs
+`./dashboard.sh resetscripts`; no stored data changes. Other units (`kW`,
+`dBm`) are refused by `validate`. The metadata file lists the stored units
+(`fields`, always `[W]` for power) and, when they differ, the units shown in
+Grafana (`grafana_display_units`). A reading near `1e-12` W (1 pW) is the
+meter's noise floor: no light is reaching the sensor, or the wavelength is
+wrong.
 
 The sensor name and its `title` also help to identify the meter:
 
@@ -438,6 +456,19 @@ values are saved as `nan`.
 in `configure`, answer `pm` to **Device type**. Without the block the serial
 number is taken as a serial port, and `validate` says *"port 'M01286907' is not a
 serial port … the reader needs a pm1xx: block"*.
+
+### Power meters: is the meter released when I stop?
+
+Yes. While a reader runs, the meter is in **Remote** and its front panel is
+locked. When the reader stops (`./dashboard.sh stop`, `restartall`, or
+`resetscripts`), it sends the USB "Go To Local" request, turns remote enable
+off, and closes the meter, like UV_calibration_v1 does when its window closes.
+The front panel works again, and other programs (pm1xx_datalogger, the
+calibration GUI) can open the meter. The log shows *"Power meter returned to
+Local"*; if the meter was already unplugged it shows *"Could not return … to
+Local"* instead, which is harmless. Discovery (`validate`, `--print-meters`)
+also gives the meter back after reading its identity. Docker gives a meter
+reader 30 seconds to do this before stopping it.
 
 ### `validate` and `selftest` pass, but `start` fails or no data arrives
 

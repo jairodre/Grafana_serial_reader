@@ -317,6 +317,24 @@ class PowerMeterReaderTests(unittest.TestCase):
         channels, _ = reader.load_layout(self.config, "laser")
         self.assertEqual([c.display_name for c in channels], ["PM103.Power_laser1", "PM103.TEMP2"])
 
+    def test_power_unit_is_for_grafana_only(self) -> None:
+        self.config.write_text(METER_YAML.replace("unit: W", "unit: uW"), encoding="utf-8")
+        channels, _ = reader.load_layout(self.config, "laser")
+        power = channels[0]
+        self.assertEqual((power.unit, power.grafana_unit), ("W", "µW"))
+        args = reader.build_parser().parse_args(
+            ["--self-test", "--config", str(self.config), "--reader", "laser",
+             "--data-dir", str(self.dir), "--outputs", "csv"]
+        )
+        self.assertEqual(reader.self_test(args), 0)
+        metadata = next((self.dir / "self-test" / "csv").glob("*_metadata.csv")).read_text(encoding="utf-8")
+        self.assertIn("PM103.power [W]", metadata)
+        self.assertIn("grafana_display_units,PM103.power [µW]", metadata)
+
+        self.config.write_text(METER_YAML.replace("unit: W", "unit: kW"), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "power unit must be one of W, mW, uW, nW, pW"):
+            reader.load_layout(self.config, "laser")
+
     def test_self_test_writes_metadata_file(self) -> None:
         args = reader.build_parser().parse_args(
             ["--self-test", "--config", str(self.config), "--reader", "laser",
@@ -329,7 +347,9 @@ class PowerMeterReaderTests(unittest.TestCase):
         self.assertIn("wavelength_nm_set,1470", text)
 
     def test_run_writes_data_metadata_and_reconnect_line(self) -> None:
+        import io
         import threading
+        from contextlib import redirect_stdout
         from unittest.mock import patch
 
         pm1xx = reader.load_pm1xx()
@@ -357,7 +377,11 @@ class PowerMeterReaderTests(unittest.TestCase):
                 patch.object(reader, "InfluxSink", lambda **kw: influx), \
                 patch.object(reader, "power_meter", lambda a, c: meter):
             stopper.start()
-            self.assertEqual(reader.run_reader(args), 0)
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(reader.run_reader(args), 0)
+        self.assertIn("Power meter returned to Local", output.getvalue())
+        self.assertEqual(meter._rm, None)
         data_file = next(p for p in (self.dir / "data" / "csv").glob("*.csv") if not p.name.endswith("_metadata.csv"))
         rows = data_file.read_text(encoding="utf-8").splitlines()
         self.assertEqual(rows[0].split(",")[2:], ["PM103.power", "PM103.temperature"])

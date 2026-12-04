@@ -393,6 +393,31 @@ class ReaderManagerTests(unittest.TestCase):
             self.assertEqual(rows, ["laser (power meter auto)"])
             graphs = [p["title"] for p in boards["laser"]["panels"] if p["type"] == "timeseries"]
             self.assertEqual(graphs, ["Optical power"])
+            graph = next(p for p in boards["laser"]["panels"] if p["type"] == "timeseries")
+            self.assertEqual(graph["fieldConfig"]["defaults"]["unit"], "watt")
+            self.assertNotIn("map(", graph["targets"][0]["query"])
+
+    def test_power_meter_unit_converts_in_grafana_only(self) -> None:
+        sensors = {"Laser1": {"enabled": True, "title": "Laser 1",
+                              "fields": [{"name": "Power_out", "unit": "uW"},
+                                         {"name": "temp", "unit": "C", "plot": False}]}}
+        config = {"readers": {"laser": {"enabled": True, "pm1xx": {}, "sensors": sensors}}}
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "readers.yaml"
+            path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+            manager.load_specs(path, ROOT)
+            board = next(iter(manager.build_dashboards(path).values()))
+            for kind in ("timeseries", "stat"):
+                panel = next(p for p in board["panels"] if p["type"] == kind)
+                self.assertEqual(panel["fieldConfig"]["defaults"]["unit"], "suffix: µW")
+                query = panel["targets"][0]["query"]
+                self.assertIn('r.sensor == "Laser1" and r.channel == "Power_out" '
+                              "then r._value * 1000000.0 else r._value", query)
+                self.assertLess(query.index("map("), query.index("yield("))
+            sensors["Laser1"]["fields"][0]["unit"] = "dBm"
+            path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "power unit must be one of"):
+                manager.load_specs(path, ROOT)
 
     def test_power_meter_validation(self) -> None:
         def check(readers: dict, message: str) -> None:

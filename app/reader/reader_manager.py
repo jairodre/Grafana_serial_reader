@@ -154,8 +154,8 @@ def validate_sensor_config(data: dict[str, Any], reader_name: str) -> None:
             f"Reader '{reader_name}' must contain a 'sensors' mapping"
         )
 
-    # One entry per column: (field name, type) when saved, None when skipped.
-    columns: list[tuple[str, str] | None] = []
+    # One entry per column: (field name, type, unit) when saved, None when skipped.
+    columns: list[tuple[str, str, str] | None] = []
     root_names: set[str] = {"timestamp_ns"}
     for sensor_name, sensor in data["sensors"].items():
         if not isinstance(sensor, dict):
@@ -198,7 +198,7 @@ def validate_sensor_config(data: dict[str, Any], reader_name: str) -> None:
                     f"Reader '{reader_name}' has duplicate ROOT branch name: {root_name}"
                 )
             root_names.add(root_name)
-            columns.append((field_name, dtype))
+            columns.append((field_name, dtype, str(field.get("unit", ""))))
 
     saved = [column for column in columns if column is not None]
     if not saved:
@@ -215,11 +215,18 @@ def validate_sensor_config(data: dict[str, Any], reader_name: str) -> None:
     if is_power_meter(data):
         pm1xx = load_pm1xx()
         pm1xx.parse_settings(data.get("pm1xx"), reader_name)
-        for field_name, dtype in saved:
+        for field_name, dtype, unit in saved:
             if pm1xx.quantity_of(field_name) is None:
                 raise ValueError(
                     f"Reader '{reader_name}' power-meter field '{field_name}' {pm1xx.FIELD_NAME_RULE}"
                 )
+            if pm1xx.quantity_of(field_name) == "power":
+                try:
+                    pm1xx.power_unit(unit)
+                except ValueError as error:
+                    raise ValueError(
+                        f"Reader '{reader_name}' power-meter field '{field_name}' {error}"
+                    ) from None
             if dtype != "float":
                 raise ValueError(
                     f"Reader '{reader_name}' power-meter field '{field_name}' must not set type: int"
@@ -241,7 +248,7 @@ def validate_sensor_config(data: dict[str, Any], reader_name: str) -> None:
         for text, column in zip(parts, columns):
             if column is None:
                 continue
-            field_name, dtype = column
+            field_name, dtype, _ = column
             try:
                 value = float(text)
             except ValueError:
@@ -834,7 +841,8 @@ def compose_overlay(specs: list[ReaderSpec]) -> str:
             **(
                 # Power meter: the USB bus, so the meter is found again after a replug
                 # (189 = USB device nodes).
-                {"device_cgroup_rules": ["c 189:* rmw"]}
+                # Time to return the meter to Local and close the files on stop.
+                {"device_cgroup_rules": ["c 189:* rmw"], "stop_grace_period": "30s"}
                 if spec.kind == "pm1xx"
                 else {"devices": [f"{spec.port}:{spec.port}"]}
             ),
@@ -932,6 +940,8 @@ def dashboard_groups(path: Path) -> list[dict[str, Any]]:
         if not isinstance(raw, dict) or not raw.get("enabled", False):
             continue
         merged = reader_config(defaults, raw)
+        meter = is_power_meter(merged)
+        pm1xx = load_pm1xx() if meter else None
         groups: dict[str, dict[str, Any]] = {}
         for sensor_name, sensor in merged.get("sensors", {}).items():
             if not isinstance(sensor, dict) or not sensor.get("enabled", False):
@@ -946,9 +956,17 @@ def dashboard_groups(path: Path) -> list[dict[str, Any]]:
             if not plotted:
                 continue
             title = str(sensor.get("title", sensor_name)).strip() or str(sensor_name)
-            group = groups.setdefault(title, {"title": title, "sensors": [], "units": set()})
+            group = groups.setdefault(
+                title, {"title": title, "sensors": [], "units": set(), "scale": []}
+            )
             group["sensors"].append((str(sensor_name), [name for name, _ in plotted]))
-            group["units"] |= {unit for _, unit in plotted}
+            for name, unit in plotted:
+                if pm1xx is not None and pm1xx.quantity_of(name) == "power":
+                    # Stored in W; shown in the unit the field sets (mW, µW, ...).
+                    unit, factor = pm1xx.power_unit(unit)
+                    if factor != 1.0:
+                        group["scale"].append((str(sensor_name), name, factor))
+                group["units"].add(unit)
         readers.append(
             {
                 "name": str(reader_name),
@@ -956,7 +974,7 @@ def dashboard_groups(path: Path) -> list[dict[str, Any]]:
                 "setup": str(merged.get("setup", reader_name)),
                 "measurement": str(merged.get("measurement", "arduino_data")),
                 "port": str(merged.get("port", "")),
-                "kind": "pm1xx" if is_power_meter(merged) else "serial",
+                "kind": "pm1xx" if meter else "serial",
                 "groups": list(groups.values()),
             }
         )
@@ -981,6 +999,15 @@ def group_query(reader: dict[str, Any], group: dict[str, Any], latest: bool) -> 
         lines.append("  |> last()")
     else:
         lines.append("  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)")
+    if group.get("scale"):
+        # Power is stored in W; convert to the unit set in readers.yaml for display only.
+        expression = "r._value"
+        for sensor, channel, factor in reversed(group["scale"]):
+            expression = (
+                f"if r.sensor == {flux_string(sensor)} and r.channel == {flux_string(channel)} "
+                f"then r._value * {factor:.1f} else {expression}"
+            )
+        lines.append(f"  |> map(fn: (r) => ({{r with _value: {expression}}}))")
     lines.append('  |> yield(name: "series")')
     return "\n".join(lines)
 

@@ -27,6 +27,25 @@ FIELD_NAME_RULE = (
 )
 
 
+# Units a power field may set. The meter always answers in W, and files and
+# InfluxDB always store W; the unit only changes what Grafana shows.
+POWER_UNITS = {
+    "W": ("W", 1.0),
+    "mW": ("mW", 1e3),
+    "uW": ("µW", 1e6), "µW": ("µW", 1e6), "\u03bcW": ("µW", 1e6),
+    "nW": ("nW", 1e9),
+    "pW": ("pW", 1e12),
+}
+
+
+def power_unit(unit: Any) -> tuple[str, float]:
+    """Return (label, factor from W) for a power field's unit; empty means W."""
+    text = str(unit if unit is not None else "").strip() or "W"
+    if text not in POWER_UNITS:
+        raise ValueError(f"power unit must be one of W, mW, uW, nW, pW (got {text!r})")
+    return POWER_UNITS[text]
+
+
 def quantity_of(name: Any) -> str | None:
     """Return the quantity a power-meter field reads, from the start of its name.
 
@@ -118,6 +137,82 @@ def parse_idn(idn: str, resource: str) -> MeterChoice | None:
     return None
 
 
+def return_to_local(inst: Any) -> None:
+    """Give the meter's front panel back: USBTMC Go To Local, then remote enable off.
+
+    Opening a USBTMC meter with PyVISA-py asserts remote enable, which locks the
+    front panel in Remote; closing the VISA session does not release it. Same
+    handoff as UV_calibration_v1 (pm1xx_acquisition.py).
+    """
+    if isinstance(inst, SimulatedInstrument):
+        inst.control_ren("deassert_gtl")
+        return
+
+    import pyvisa
+    from pyvisa.constants import RENLineOperation, StatusCode
+
+    try:
+        inst.control_ren(RENLineOperation.deassert_gtl)
+        return
+    except pyvisa.errors.VisaIOError as exc:
+        if exc.error_code != StatusCode.error_nonsupported_operation:
+            raise
+        unsupported = exc
+
+    # PyVISA-py 0.8.1 asserts REN when it opens a USBTMC device but does not
+    # implement control_ren for USB. Send the two USB488 class requests on the
+    # open transport, so they reach the same device and interface before VISA closes.
+    from pyvisa_py.highlevel import PyVisaLibrary
+    from pyvisa_py.protocols.usbtmc import Request, UsbTmcStatus
+    from usb import util as usb_util
+
+    if not isinstance(inst.visalib, PyVisaLibrary):
+        raise unsupported
+    transport = inst.visalib.sessions[inst.session].interface
+    capabilities = transport._capabilities
+    # Older releases store the USB488 flags directly; newer ones under "usb488".
+    usb488 = capabilities.get("usb488") if isinstance(capabilities, dict) else capabilities
+    if usb488 is None or not usb488.ren_control:
+        return  # This transport did not assert remote enable.
+
+    request_type = usb_util.build_request_type(
+        usb_util.CTRL_IN, usb_util.CTRL_TYPE_CLASS, usb_util.CTRL_RECIPIENT_INTERFACE
+    )
+    failures = []
+    # Deassert REN even if Go To Local fails, so the panel is still released.
+    for request in (Request.go_to_local, Request.ren_control):
+        try:
+            response = transport.usb_dev.ctrl_transfer(
+                request_type, request, 0, transport.usb_intf.bInterfaceNumber, 1, timeout=1000
+            )
+            if not response or response[0] != UsbTmcStatus.success:
+                failures.append(f"{request.name}: USBTMC status {list(response)}")
+        except OSError as exc:
+            failures.append(f"{request.name}: {exc}")
+    if failures:
+        raise RuntimeError(", ".join(failures))
+
+
+def close_instrument(inst: Any, on_warning: Callable[[str], None] | None = None) -> bool:
+    """Return a USB meter to Local, then close it. True when Local was confirmed."""
+    resource = str(getattr(inst, "resource_name", "") or "")
+    released = False
+    try:
+        if resource.upper().startswith("USB") and resource.upper().endswith("::INSTR"):
+            return_to_local(inst)
+            released = True
+    except Exception as exc:
+        # A failed handoff must not stop the close (the meter may be unplugged).
+        if on_warning is not None:
+            on_warning(f"Could not return {resource} to Local: {exc}")
+    finally:
+        try:
+            inst.close()
+        except Exception:
+            pass
+    return released
+
+
 def discover(rm: Any) -> list[MeterChoice]:
     """Find Thorlabs power meters among the VISA resources."""
     meters: list[MeterChoice] = []
@@ -145,10 +240,7 @@ def discover(rm: Any) -> list[MeterChoice]:
             continue
         finally:
             if inst is not None:
-                try:
-                    inst.close()
-                except Exception:
-                    pass
+                close_instrument(inst)  # opening asserted Remote; give the panel back
     return meters
 
 
@@ -208,8 +300,10 @@ class Pm1xxMeter:
         port: str,
         settings: Pm1xxSettings,
         resource_manager_factory: Callable[[str], Any] | None = None,
+        on_warning: Callable[[str], None] | None = None,
     ) -> None:
         self.port = port
+        self._warn = on_warning or (lambda message: print(f"[METER WARNING] {message}", flush=True))
         self.settings = settings
         self._factory = resource_manager_factory or _pyvisa_resource_manager
         self._rm: Any = None
@@ -306,15 +400,19 @@ class Pm1xxMeter:
             return float(self._inst.query("MEAS:TEMP?").strip())
         raise ValueError(f"Unknown power-meter quantity: {quantity}")
 
-    def close(self) -> None:
-        for item in (self._inst, self._rm):
-            if item is not None:
-                try:
-                    item.close()
-                except Exception:
-                    pass
+    def close(self) -> bool:
+        """Return the meter to Local and close it. True when an open meter was released."""
+        released = False
+        if self._inst is not None:
+            released = close_instrument(self._inst, self._warn)
+        if self._rm is not None:
+            try:
+                self._rm.close()
+            except Exception:
+                pass
         self._inst = None
         self._rm = None
+        return released
 
 
 def _pyvisa_resource_manager(backend: str) -> Any:
@@ -345,8 +443,12 @@ class SimulatedInstrument:
         self.serial = serial
         self.state = state
         self.temperature = temperature
+        self.resource_name = f"USB0::0x1313::0x8078::{serial}::INSTR"
         self.write_termination = "\n"
         self.read_termination = "\n"
+
+    def control_ren(self, mode: Any) -> None:
+        self.state.commands.append(f"<REN {mode}>")
 
     def write(self, command: str) -> None:
         self.state.commands.append(command)

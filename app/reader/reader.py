@@ -15,7 +15,7 @@ import signal
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -36,6 +36,7 @@ class Channel:
     dtype: str
     column: int = -1
     plot: bool = True
+    grafana_unit: str = ""   # power meters: unit Grafana shows when it differs from the stored one
 
     @property
     def display_name(self) -> str:
@@ -67,6 +68,12 @@ def load_pm1xx() -> Any:
     import pm1xx
 
     return pm1xx
+
+
+def grafana_units_metadata(channels: Sequence[Channel]) -> dict[str, str]:
+    """Metadata entry naming the power fields Grafana shows in another unit than the files."""
+    shown = [f"{c.display_name} [{c.grafana_unit}]" for c in channels if c.plot and c.grafana_unit]
+    return {"grafana_display_units": ",".join(shown)} if shown else {}
 
 
 def is_power_meter(config: dict[str, Any]) -> bool:
@@ -173,11 +180,18 @@ def load_layout(
         )
     if is_power_meter(config):
         pm1xx = load_pm1xx()
-        for channel in channels:
+        for index, channel in enumerate(channels):
             if pm1xx.quantity_of(channel.name) is None:
                 raise ValueError(f"Power-meter field {channel.display_name} {pm1xx.FIELD_NAME_RULE}")
             if channel.dtype != "float":
                 raise ValueError(f"Power-meter field {channel.display_name} must not set type: int")
+            if pm1xx.quantity_of(channel.name) == "power":
+                try:
+                    label, _ = pm1xx.power_unit(channel.unit)
+                except ValueError as error:
+                    raise ValueError(f"Power-meter field {channel.display_name} {error}") from None
+                # Files and InfluxDB keep the meter's watts; the unit is applied in Grafana.
+                channels[index] = replace(channel, unit="W", grafana_unit="" if label == "W" else label)
     return channels, column
 
 
@@ -825,6 +839,7 @@ def run_power_meter_reader(args: argparse.Namespace, config: dict[str, Any]) -> 
         "setup": args.setup,
         "measurement": args.measurement,
         "fields": ",".join(f"{c.display_name} [{c.unit}]" for c in channels),
+        **grafana_units_metadata(channels),
     }
 
     print("Power-meter reader")
@@ -899,7 +914,8 @@ def run_power_meter_reader(args: argparse.Namespace, config: dict[str, Any]) -> 
                 meter.close()
                 wait_or_stop(args.reconnect_seconds, args.stop_file)
     finally:
-        meter.close()
+        if meter.close():
+            print("Power meter returned to Local (front panel usable again).", flush=True)
         if files is not None:
             files.close()
         else:
@@ -925,7 +941,12 @@ def self_test_power_meter(args: argparse.Namespace, config: dict[str, Any]) -> i
         csv_rotate_hours=0,
         root_rotate_hours=0,
         influx_sink=None,
-        metadata={"reader": str(args.reader or ""), **info},
+        metadata={
+            "reader": str(args.reader or ""),
+            "fields": ",".join(f"{c.display_name} [{c.unit}]" for c in channels),
+            **grafana_units_metadata(channels),
+            **info,
+        },
     )
     files.write(datetime.now(timezone.utc), [meter.read(c.name) for c in channels])
     files.close()
