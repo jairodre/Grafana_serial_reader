@@ -687,6 +687,22 @@ def styled_config(data: dict[str, Any]) -> dict[str, Any]:
         name: style_section(raw) if isinstance(raw, dict) else raw
         for name, raw in data["readers"].items()
     }
+    if isinstance(styled.get("dashboards"), dict):
+        # Keep layout rows on one line each: - [L2 latest, L2_Total latest]
+        def style_board(board: Any) -> Any:
+            if not (isinstance(board, dict) and isinstance(board.get("layout"), list)):
+                return board
+            rows = []
+            for row in board["layout"]:
+                if isinstance(row, list):
+                    row = _FlowList(row)
+                elif isinstance(row, dict) and isinstance(row.get("panels"), list):
+                    row = _FlowMap({**row, "panels": _FlowList(row["panels"])})
+                elif isinstance(row, dict):
+                    row = _FlowMap(row)
+                rows.append(row)
+            return {**board, "layout": rows}
+        styled["dashboards"] = {name: style_board(board) for name, board in styled["dashboards"].items()}
     return styled
 
 
@@ -1000,15 +1016,18 @@ def channel_filter(group: dict[str, Any]) -> str:
     return "(" + " or ".join(f"({part})" for part in parts) + ")"
 
 
-def group_query(reader: dict[str, Any], group: dict[str, Any]) -> str:
-    """The query of one graph; its latest-values panel reuses this result."""
+def group_query(reader: dict[str, Any], group: dict[str, Any], latest: bool = False) -> str:
+    """The query of one graph. A latest-values panel normally reuses the graph's
+    result; it runs its own query (latest=True, ending in last()) only when its
+    graph is not shown in the same dashboard section."""
     lines = [
         "from(bucket: v.defaultBucket)",
         "  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)",
         f'  |> filter(fn: (r) => r._measurement == {flux_string(reader["measurement"])} and r._field == "value"',
         f'      and r.setup == {flux_string(reader["setup"])}',
         f"      and {channel_filter(group)})",
-        "  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)",
+        "  |> last()" if latest
+        else "  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)",
     ]
     if group.get("scale"):
         # Power is stored in W; convert to the unit set in readers.yaml for display only.
@@ -1023,48 +1042,297 @@ def group_query(reader: dict[str, Any], group: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def build_dashboard(title: str, readers: list[dict[str, Any]]) -> dict[str, Any]:
-    """Build one Grafana dashboard: a section per reader, and per graph group a
-    time-series graph with a latest-values panel beside it."""
-    display_name = "${__field.labels.sensor}/${__field.labels.channel}"
-    panels: list[dict[str, Any]] = []
-    next_id = 1
+# ----------------------------------------------------------------------------
+# Dashboard layout: where each panel goes on Grafana's 24-column grid
+# ----------------------------------------------------------------------------
+
+GRID_WIDTH = 24
+GRAPH_WIDTH = 18          # default layout: graph on the left, latest values on the right
+GRAPH_HEIGHT = 9
+LATEST_ROW_HEIGHT = 6     # layout rows that hold only latest-values panels
+DASHBOARD_SETTING_KEYS = {"layout", "others"}
+
+
+def reader_section_title(reader: dict[str, Any]) -> str:
+    if reader.get("kind") == "pm1xx":
+        return f"{reader['name']} (power meter {reader['port']})"
+    return f"{reader['name']} ({reader['port']})"
+
+
+def default_placements(readers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A section per reader; per graph, the graph with its latest values beside it."""
+    placements: list[dict[str, Any]] = []
     y = 0
-
-    def new_id() -> int:
-        nonlocal next_id
-        next_id += 1
-        return next_id - 1
-
     for reader in readers:
-        panels.append(
-            {
-                "type": "row",
-                "id": new_id(),
-                "title": (
-                    f"{reader['name']} (power meter {reader['port']})"
-                    if reader.get("kind") == "pm1xx"
-                    else f"{reader['name']} ({reader['port']})"
-                ),
-                "collapsed": False,
-                "gridPos": {"h": 1, "w": 24, "x": 0, "y": y},
-                "panels": [],
-            }
-        )
+        placements.append({"row": reader_section_title(reader), "y": y})
         y += 1
         for group in reader["groups"]:
-            unit = grafana_unit(group["units"])
-            defaults: dict[str, Any] = {"displayName": display_name}
-            if unit:
-                defaults["unit"] = unit
-            graph_id = new_id()
+            placements.append({"kind": "graph", "reader": reader, "group": group,
+                               "x": 0, "y": y, "w": GRAPH_WIDTH, "h": GRAPH_HEIGHT})
+            placements.append({"kind": "latest", "reader": reader, "group": group,
+                               "x": GRAPH_WIDTH, "y": y, "w": GRID_WIDTH - GRAPH_WIDTH,
+                               "h": GRAPH_HEIGHT})
+            y += GRAPH_HEIGHT
+    return placements
+
+
+def dashboard_settings(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The optional top-level `dashboards:` section, checked."""
+    section = data.get("dashboards")
+    if section is None:
+        return {}
+    if not isinstance(section, dict):
+        raise ValueError("dashboards must be a mapping of dashboard names")
+    settings: dict[str, dict[str, Any]] = {}
+    for name, value in section.items():
+        label = f"dashboards: '{name}'"
+        if value is None:
+            value = {}
+        if not isinstance(value, dict):
+            raise ValueError(f"{label} must be a mapping (layout:, others:)")
+        unknown = set(value) - DASHBOARD_SETTING_KEYS
+        if unknown:
+            raise ValueError(f"{label} has unknown setting(s): {', '.join(sorted(map(str, unknown)))}; "
+                             "use layout and others")
+        if "layout" in value and not isinstance(value["layout"], list):
+            raise ValueError(f"{label} layout must be a list of rows")
+        others = str(value.get("others", "show")).strip().lower()
+        if others not in {"show", "hide"}:
+            raise ValueError(f"{label} others must be show or hide")
+        settings[str(name).strip()] = {"layout": value.get("layout"), "others": others}
+    return settings
+
+
+def dashboard_sensor_states(data: dict[str, Any]) -> dict[str, dict[tuple[str, str], str]]:
+    """Every sensor of every reader (enabled or not), by dashboard:
+    {dashboard: {(reader, sensor): "plotted" | "unplotted" | "disabled"}}."""
+    defaults = data.get("defaults", {}) or {}
+    states: dict[str, dict[tuple[str, str], str]] = {}
+    for reader_name, raw in data["readers"].items():
+        if not isinstance(raw, dict):
+            continue
+        merged = reader_config(defaults, raw)
+        try:
+            board = reader_dashboard(merged, str(reader_name))
+        except ValueError:
+            continue
+        reader_on = bool(raw.get("enabled", False))
+        sensors = merged.get("sensors") if isinstance(merged.get("sensors"), dict) else {}
+        for sensor_name, sensor in sensors.items():
+            if not isinstance(sensor, dict):
+                continue
+            if not (reader_on and sensor.get("enabled", False)):
+                state = "disabled"
+            elif any(isinstance(f, dict) and not f.get("skip", False) and f.get("plot", True)
+                     for f in sensor.get("fields", []) or []):
+                state = "plotted"
+            else:
+                state = "unplotted"
+            states.setdefault(board, {})[(str(reader_name), str(sensor_name))] = state
+    return states
+
+
+def parse_panel_ref(text: Any, where: str) -> tuple[str, bool, int | None]:
+    """'L2' -> graph, 'L2 latest' -> latest values; an optional ':width' (1-24)."""
+    ref = str(text).strip()
+    width = None
+    match = re.fullmatch(r"(.+?)\s*:\s*(\d+)", ref)
+    if match:
+        ref, width = match.group(1).strip(), int(match.group(2))
+        if not 1 <= width <= GRID_WIDTH:
+            raise ValueError(f"{where}: width of '{text}' must be 1 to {GRID_WIDTH}")
+    latest = False
+    match = re.fullmatch(r"(.+?)\s+latest", ref, re.IGNORECASE)
+    if match:
+        ref, latest = match.group(1).strip(), True
+    if not ref:
+        raise ValueError(f"{where}: empty panel name")
+    return ref, latest, width
+
+
+def layout_rows(layout: list[Any], label: str) -> list[dict[str, Any]]:
+    """Normalize layout entries to {"row": title} or {"panels": [...], "height": n|None}."""
+    rows: list[dict[str, Any]] = []
+    for number, entry in enumerate(layout, 1):
+        where = f"{label} layout line {number}"
+        if isinstance(entry, dict) and set(entry) == {"row"}:
+            title = str(entry["row"] or "").strip()
+            if not title:
+                raise ValueError(f"{where}: row needs a title")
+            rows.append({"row": title})
+            continue
+        height = None
+        if isinstance(entry, dict):
+            unknown = set(entry) - {"panels", "height"}
+            if unknown or "panels" not in entry:
+                raise ValueError(f"{where}: use a list of panels, {{row: Title}}, "
+                                 "or {height: N, panels: [...]}")
+            height = entry.get("height")
+            if not isinstance(height, int) or isinstance(height, bool) or not 1 <= height <= 50:
+                raise ValueError(f"{where}: height must be a whole number from 1 to 50")
+            entry = entry["panels"]
+        if isinstance(entry, str):
+            # "| L2 latest | L2_Total latest |" or a single panel name
+            entry = [part for part in (p.strip() for p in entry.split("|")) if part]
+        if not isinstance(entry, list) or not entry:
+            raise ValueError(f"{where}: a row needs at least one panel")
+        rows.append({"panels": [parse_panel_ref(item, where) for item in entry],
+                     "height": height, "where": where})
+    return rows
+
+
+def layout_placements(
+    title: str,
+    readers: list[dict[str, Any]],
+    settings: dict[str, Any],
+    states: dict[tuple[str, str], str],
+) -> list[dict[str, Any]]:
+    """Place the panels named in `layout:`; unlisted panels follow (others: show)."""
+    label = f"Dashboard '{title}'"
+    by_sensor: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+    for reader in readers:
+        for group in reader["groups"]:
+            for sensor, _ in group["sensors"]:
+                by_sensor.setdefault(sensor, []).append((reader, group))
+    names = sorted({f"{s}" for s in by_sensor})
+
+    def resolve(ref: str, where: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        matches = list(by_sensor.get(ref, []))
+        qualified = None
+        if not matches:
+            for index in [i for i, char in enumerate(ref) if char == "."]:
+                reader_name, sensor_name = ref[:index], ref[index + 1:]
+                if (reader_name, sensor_name) in states:
+                    qualified = (reader_name, sensor_name)
+                    matches = [m for m in by_sensor.get(sensor_name, []) if m[0]["name"] == reader_name]
+                    break
+        if len(matches) > 1:
+            choices = " or ".join(f"{reader['name']}.{ref}" for reader, _ in matches)
+            raise ValueError(f"{where}: '{ref}' is a sensor of several readers; write {choices}")
+        if matches:
+            return matches[0]
+        keys = [qualified] if qualified else [key for key in states if key[1] == ref]
+        if keys and all(states[key] == "disabled" for key in keys):
+            return None  # its reader or sensor is disabled: leave the panel out for now
+        if keys:
+            raise ValueError(f"{where}: sensor '{ref}' has no plotted fields (plot: false or skip: true)")
+        raise ValueError(f"{where}: unknown panel '{ref}'. Use a sensor name, optionally followed by "
+                         f"' latest'; sensors on this dashboard: {', '.join(names) or 'none'}")
+
+    placements: list[dict[str, Any]] = []
+    placed: dict[tuple[str, str, str], str] = {}   # panel -> the name that placed it
+    y = 0
+    for row in layout_rows(settings["layout"], label):
+        if "row" in row:
+            placements.append({"row": row["row"], "y": y})
+            y += 1
+            continue
+        items = []
+        for ref, latest, width in row["panels"]:
+            target = resolve(ref, row["where"])
+            if target is None:
+                continue
+            reader, group = target
+            kind = "latest" if latest else "graph"
+            key = (reader["name"], group["title"], kind)
+            shown = f"{ref} latest" if latest else ref
+            if key in placed:
+                note = "" if placed[key] == shown else (
+                    f" as '{placed[key]}' (sensors with the same title, '{group['title']}', "
+                    "share one graph)"
+                )
+                raise ValueError(f"{row['where']}: '{shown}' is already placed{note}")
+            placed[key] = shown
+            items.append({"kind": kind, "reader": reader, "group": group, "w": width})
+        if not items:
+            continue
+        fixed = sum(item["w"] for item in items if item["w"] is not None)
+        free = [item for item in items if item["w"] is None]
+        if fixed + len(free) > GRID_WIDTH:
+            raise ValueError(f"{row['where']}: the panels are wider than {GRID_WIDTH} columns "
+                             f"(widths given: {fixed}, panels without a width: {len(free)})")
+        if free:
+            base, extra = divmod(GRID_WIDTH - fixed, len(free))
+            for index, item in enumerate(free):
+                item["w"] = base + (1 if index < extra else 0)
+        height = row["height"] or (
+            LATEST_ROW_HEIGHT if all(item["kind"] == "latest" for item in items) else GRAPH_HEIGHT
+        )
+        x = 0
+        for item in items:
+            placements.append({**item, "x": x, "y": y, "h": height})
+            x += item["w"]
+        y += height
+
+    if settings["others"] == "show":
+        for reader in readers:
+            missing = [
+                (group, kind) for group in reader["groups"] for kind in ("graph", "latest")
+                if (reader["name"], group["title"], kind) not in placed
+            ]
+            if not missing:
+                continue
+            placements.append({"row": reader_section_title(reader), "y": y})
+            y += 1
+            for group in reader["groups"]:
+                kinds = [kind for g, kind in missing if g is group]
+                if not kinds:
+                    continue
+                for kind in kinds:
+                    x, w = (0, GRAPH_WIDTH) if kind == "graph" else (GRAPH_WIDTH, GRID_WIDTH - GRAPH_WIDTH)
+                    placements.append({"kind": kind, "reader": reader, "group": group,
+                                       "x": x, "y": y, "w": w, "h": GRAPH_HEIGHT})
+                y += GRAPH_HEIGHT
+    return placements
+
+
+def build_dashboard(
+    title: str,
+    readers: list[dict[str, Any]],
+    settings: dict[str, Any] | None = None,
+    states: dict[tuple[str, str], str] | None = None,
+) -> dict[str, Any]:
+    """Build one Grafana dashboard. Without a layout: a section per reader, and per
+    graph group a time-series graph with a latest-values panel beside it."""
+    if settings and settings.get("layout") is not None:
+        placements = layout_placements(title, readers, settings, states or {})
+    else:
+        placements = default_placements(readers)
+
+    # Ids in placement order; sections are counted by row headers.
+    graphs: dict[tuple[str, str], tuple[int, int]] = {}
+    section = 0
+    for number, placement in enumerate(placements, 1):
+        placement["id"] = number
+        if "row" in placement:
+            section += 1
+        placement["section"] = section
+        if placement.get("kind") == "graph":
+            graphs[(placement["reader"]["name"], placement["group"]["title"])] = (number, section)
+
+    display_name = "${__field.labels.sensor}/${__field.labels.channel}"
+    panels: list[dict[str, Any]] = []
+    for placement in placements:
+        if "row" in placement:
+            panels.append({"type": "row", "id": placement["id"], "title": placement["row"],
+                           "collapsed": False,
+                           "gridPos": {"h": 1, "w": GRID_WIDTH, "x": 0, "y": placement["y"]},
+                           "panels": []})
+            continue
+        reader, group = placement["reader"], placement["group"]
+        grid = {"h": placement["h"], "w": placement["w"], "x": placement["x"], "y": placement["y"]}
+        unit = grafana_unit(group["units"])
+        defaults: dict[str, Any] = {"displayName": display_name}
+        if unit:
+            defaults["unit"] = unit
+        if placement["kind"] == "graph":
             panels.append(
                 {
                     "type": "timeseries",
-                    "id": graph_id,
+                    "id": placement["id"],
                     "title": group["title"],
                     "datasource": DATASOURCE,
-                    "gridPos": {"h": 9, "w": 18, "x": 0, "y": y},
+                    "gridPos": grid,
                     "fieldConfig": {
                         "defaults": {
                             **defaults,
@@ -1082,32 +1350,41 @@ def build_dashboard(title: str, readers: list[dict[str, Any]]) -> dict[str, Any]
                                  "query": group_query(reader, group)}],
                 }
             )
-            panels.append(
-                {
-                    "type": "stat",
-                    "id": new_id(),
-                    "title": f"{group['title']} - latest",
-                    # No query of its own: the last value of the graph beside it.
-                    "datasource": DASHBOARD_SOURCE,
-                    "gridPos": {"h": 9, "w": 6, "x": 18, "y": y},
-                    "fieldConfig": {
-                        "defaults": {**defaults, "color": {"mode": "fixed", "fixedColor": "text"}},
-                        "overrides": [],
-                    },
-                    "options": {
-                        "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": False},
-                        "orientation": "horizontal",
-                        "textMode": "value_and_name",
-                        "colorMode": "none",
-                        "graphMode": "none",
-                        "justifyMode": "auto",
-                        "wideLayout": True,
-                        "showPercentChange": False,
-                    },
-                    "targets": [{"datasource": DASHBOARD_SOURCE, "refId": "A", "panelId": graph_id}],
-                }
-            )
-            y += 9
+            continue
+        graph = graphs.get((reader["name"], group["title"]))
+        if graph is not None and graph[1] == placement["section"]:
+            # No query of its own: the last value of the graph (same section, so
+            # collapsing a section never leaves it without its source).
+            source = DASHBOARD_SOURCE
+            targets = [{"datasource": DASHBOARD_SOURCE, "refId": "A", "panelId": graph[0]}]
+        else:
+            source = DATASOURCE
+            targets = [{"datasource": DATASOURCE, "refId": "A",
+                        "query": group_query(reader, group, latest=True)}]
+        panels.append(
+            {
+                "type": "stat",
+                "id": placement["id"],
+                "title": f"{group['title']} - latest",
+                "datasource": source,
+                "gridPos": grid,
+                "fieldConfig": {
+                    "defaults": {**defaults, "color": {"mode": "fixed", "fixedColor": "text"}},
+                    "overrides": [],
+                },
+                "options": {
+                    "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": False},
+                    "orientation": "horizontal",
+                    "textMode": "value_and_name",
+                    "colorMode": "none",
+                    "graphMode": "none",
+                    "justifyMode": "auto",
+                    "wideLayout": True,
+                    "showPercentChange": False,
+                },
+                "targets": targets,
+            }
+        )
 
     return {
         "annotations": {"list": []},
@@ -1134,11 +1411,23 @@ def build_dashboard(title: str, readers: list[dict[str, Any]]) -> dict[str, Any]
 
 
 def build_dashboards(path: Path) -> dict[str, dict[str, Any]]:
-    """Return {uid: dashboard}, one dashboard per reader `dashboard` name, in YAML order."""
+    """Return {uid: dashboard}, one dashboard per reader `dashboard` name, in YAML order,
+    arranged by the optional `dashboards: <name>: layout:` section."""
+    data = read_yaml(path)
+    settings = dashboard_settings(data)
+    states = dashboard_sensor_states(data)
+    for name in settings:
+        if name not in states:
+            used = ", ".join(sorted(states)) or "none"
+            raise ValueError(f"dashboards: '{name}' is not the dashboard of any reader "
+                             f"(names must match dashboard: exactly; in use: {used})")
     by_name: dict[str, list[dict[str, Any]]] = {}
     for reader in dashboard_groups(path):
         by_name.setdefault(reader["dashboard"], []).append(reader)
-    return {dashboard_uid(name): build_dashboard(name, readers) for name, readers in by_name.items()}
+    return {
+        dashboard_uid(name): build_dashboard(name, readers, settings.get(name), states.get(name, {}))
+        for name, readers in by_name.items()
+    }
 
 
 def is_generated_dashboard(path: Path) -> bool:
@@ -1304,6 +1593,13 @@ def main() -> int:
                     else f"{spec.port} @ {spec.baudrate}"
                 )
                 print(f"OK {spec.name}: {where}, outputs={','.join(spec.outputs)}")
+            # Builds every dashboard, so layout mistakes show up here, not at start.
+            boards = build_dashboards(config_path)
+            settings = dashboard_settings(read_yaml(config_path))
+            for board in boards.values():
+                if (settings.get(board["title"]) or {}).get("layout") is not None:
+                    shown = sum(1 for panel in board["panels"] if panel["type"] != "row")
+                    print(f"OK dashboard {board['title']}: layout, {shown} panels")
             return 0
         if args.write_dashboards:
             result = write_dashboards(config_path, args.write_dashboards.resolve())

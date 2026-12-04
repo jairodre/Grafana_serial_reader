@@ -1337,6 +1337,58 @@ own JSON files in that folder are never touched. Renaming a dashboard gives it a
 new UID and URL, so update any bookmark. Two names that differ only in case or
 punctuation (`Scale` and `scale`) map to the same UID; `validate` rejects them.
 
+### Panel layout: `dashboards:` / `layout`
+
+The optional top-level `dashboards:` section arranges one dashboard's panels on
+Grafana's 24-column grid. Without it, `default_placements()` gives each reader a
+row header and, per graph group, the graph (18 columns) with its latest-values
+panel (6 columns), 9 units high, exactly as before.
+
+```yaml
+dashboards:
+  1OPC CH552:
+    layout:
+      - [L2 latest, L2_Total latest, L3 latest, L3_Total latest]
+      - [L2, L2_Total]
+      - [L3:16, L3_Total:8]
+      - {row: Power meter}
+      - {height: 6, panels: [L3_Power, L3_Temp]}
+    others: show            # or hide
+```
+
+`layout_placements()` reads it line by line:
+
+| Entry | Effect |
+|---|---|
+| list of names, or a `"| a | b |"` string | one row of panels; `name` is a graph, `name latest` its stat panel, `name:N` sets N columns |
+| `{row: Title}` | a Grafana row panel (collapsible section header) |
+| `{height: N, panels: [...]}` | a row N units high |
+
+- Names are sensor names; a graph is found through any sensor of its title group.
+  `reader.sensor` resolves a name used by two readers on the same dashboard;
+  without it the name is rejected as ambiguous.
+- Widths not given share the remaining columns equally (the first panels get
+  the extra column when it does not divide evenly). Default height: 6 for a row
+  of only latest-values panels, otherwise 9.
+- Errors (raised by `build_dashboards()`, so `validate` reports them): unknown
+  name (with the list of sensors on the dashboard), a sensor whose fields are all
+  `plot: false`/`skip: true`, a panel placed twice, widths over 24, a bad entry,
+  and a `dashboards:` name that no reader's `dashboard:` uses.
+- Names of a disabled reader or sensor are skipped silently
+  (`dashboard_sensor_states()` knows every sensor, enabled or not), and the row
+  is divided among the panels left.
+- `others: show` appends every panel not placed, under its reader's row header;
+  `others: hide` leaves them out.
+- A latest-values panel uses the `-- Dashboard --` datasource with the graph's
+  `panelId` only when that graph is on the dashboard in the same section (the
+  same row header, or both before the first header). Otherwise it runs its own
+  query ending in `last()`, because Grafana does not load panels inside a
+  collapsed row, which would leave the stat panel without data.
+- `configure` keeps the section and writes each layout row on one line.
+- If dashboard generation fails on `start`, `startservices`, or `resetscripts`,
+  the launcher prints a warning and keeps the previous dashboard files; readers
+  are not affected.
+
 ### Customizing a dashboard
 
 Because the files are generated, changes saved in the browser to a generated
@@ -1344,6 +1396,8 @@ dashboard are replaced the next time its file changes (after a `readers.yaml`
 change followed by `start` or `resetscripts`). To keep your own layout,
 thresholds, or styling:
 
+- arrange panels with `dashboards: <name>: layout:` (above), which survives
+  every regeneration;
 - use **Save dashboard → Save as** in Grafana to make a copy with a new title;
   the copy is stored in the `grafana-data` volume and is never overwritten; or
 - add your own JSON file with a different `uid` to `app/grafana/dashboards/`.

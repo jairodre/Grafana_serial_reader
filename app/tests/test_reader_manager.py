@@ -23,6 +23,13 @@ sys.modules[SPEC.name] = manager
 SPEC.loader.exec_module(manager)
 
 
+def manager_dump(data: dict) -> str:
+    import io
+    stream = io.StringIO()
+    manager.dump_config(data, stream)
+    return stream.getvalue()
+
+
 def reader(port: str, fields: list[dict[str, str]] | None = None) -> dict:
     fields = fields or [{"name": "value"}]
     return {
@@ -401,6 +408,177 @@ class ReaderManagerTests(unittest.TestCase):
             graph = next(p for p in boards["laser"]["panels"] if p["type"] == "timeseries")
             self.assertEqual(graph["fieldConfig"]["defaults"]["unit"], "watt")
             self.assertNotIn("map(", graph["targets"][0]["query"])
+
+    # ---- dashboards: layout --------------------------------------------------
+
+    LAYOUT_READERS = {
+        "ch552": {
+            "enabled": True, "port": "/dev/ttyACM2", "dashboard": "Rack", "setup": "ch552",
+            "sensors": {
+                "L2": {"enabled": True, "title": "L2 U1, U2, U3",
+                       "fields": [{"name": "U1"}, {"name": "U2"}, {"name": "U3"}]},
+                "L2_Total": {"enabled": True, "title": "L2 Total", "fields": [{"name": "Total"}]},
+                "Rack": {"enabled": True, "fields": [{"name": "temperature", "unit": "C"}]},
+                "Spare": {"enabled": True, "fields": [{"name": "s", "plot": False}]},
+            },
+        },
+        "meter": {
+            "enabled": True, "port": "auto", "dashboard": "Rack", "pm1xx": {},
+            "sensors": {"L3_Power": {"enabled": True, "title": "L3 power",
+                                     "fields": [{"name": "power", "unit": "W"}]}},
+        },
+    }
+
+    def layout_board(self, layout: object, others: str | None = None,
+                     readers: dict | None = None) -> list[dict]:
+        board_settings: dict = {"layout": layout}
+        if others is not None:
+            board_settings["others"] = others
+        config = {"dashboards": {"Rack": board_settings},
+                  "readers": readers or self.LAYOUT_READERS}
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "readers.yaml"
+            path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+            return manager.build_dashboards(path)["rack"]["panels"]
+
+    @staticmethod
+    def summary(panels: list[dict]) -> list[tuple]:
+        return [(p["type"], p["title"], p["gridPos"]["x"], p["gridPos"]["y"],
+                 p["gridPos"]["w"], p["gridPos"]["h"]) for p in panels]
+
+    def test_layout_places_panels_in_rows(self) -> None:
+        panels = self.layout_board([
+            ["L2 latest", "L2_Total latest", "L3_Power latest"],
+            ["L2", "L2_Total"],
+            ["L3_Power:16", "Rack"],
+            {"height": 4, "panels": ["Rack latest"]},
+        ])
+        self.assertEqual(self.summary(panels), [
+            ("stat", "L2 U1, U2, U3 - latest", 0, 0, 8, 6),
+            ("stat", "L2 Total - latest", 8, 0, 8, 6),
+            ("stat", "L3 power - latest", 16, 0, 8, 6),
+            ("timeseries", "L2 U1, U2, U3", 0, 6, 12, 9),
+            ("timeseries", "L2 Total", 12, 6, 12, 9),
+            ("timeseries", "L3 power", 0, 15, 16, 9),
+            ("timeseries", "Rack", 16, 15, 8, 9),
+            ("stat", "Rack - latest", 0, 24, 24, 4),
+        ])
+        ids = {p["title"]: p["id"] for p in panels}
+        for latest, graph in (("L2 U1, U2, U3 - latest", "L2 U1, U2, U3"), ("Rack - latest", "Rack")):
+            panel = next(p for p in panels if p["title"] == latest)
+            self.assertEqual(panel["targets"][0]["panelId"], ids[graph])  # reuses the graph
+        self.assertFalse(any(p["type"] == "row" for p in panels))      # everything listed
+
+    def test_layout_pipe_rows_and_uneven_split(self) -> None:
+        panels = self.layout_board(["| L2 | L2_Total | Rack | L3_Power | L2 latest |"])
+        self.assertEqual([p["gridPos"]["w"] for p in panels[:5]], [5, 5, 5, 5, 4])
+        self.assertEqual(sum(p["gridPos"]["w"] for p in panels[:5]), 24)
+
+    def test_layout_sections_and_unlisted_panels(self) -> None:
+        panels = self.layout_board([["L2 latest", "Rack latest"], {"row": "Graphs"}, ["L2"]])
+        titles = [(p["type"], p["title"]) for p in panels]
+        self.assertEqual(titles[:4], [("stat", "L2 U1, U2, U3 - latest"), ("stat", "Rack - latest"),
+                                      ("row", "Graphs"), ("timeseries", "L2 U1, U2, U3")])
+        # L2's graph is under another section: its latest panel runs its own last() query,
+        # so collapsing "Graphs" cannot leave it empty.
+        l2_latest = panels[0]
+        self.assertEqual(l2_latest["datasource"], manager.DATASOURCE)
+        self.assertIn("|> last()", l2_latest["targets"][0]["query"])
+        self.assertNotIn("aggregateWindow", l2_latest["targets"][0]["query"])
+        # Unlisted panels follow under their reader's section header (others: show).
+        self.assertEqual(titles[4:], [
+            ("row", "ch552 (/dev/ttyACM2)"),
+            ("timeseries", "L2 Total"), ("stat", "L2 Total - latest"),
+            ("timeseries", "Rack"),
+            ("row", "meter (power meter auto)"),
+            ("timeseries", "L3 power"), ("stat", "L3 power - latest"),
+        ])
+        rack_graph = next(p for p in panels if p["title"] == "Rack")
+        self.assertEqual(rack_graph["gridPos"]["w"], 18)
+        # The Rack graph now sits in a later section than "Rack - latest": own query.
+        self.assertIn("|> last()", panels[1]["targets"][0]["query"])
+
+        hidden = self.layout_board([["L2", "L2 latest"]], others="hide")
+        self.assertEqual([(p["type"], p["title"]) for p in hidden],
+                         [("timeseries", "L2 U1, U2, U3"), ("stat", "L2 U1, U2, U3 - latest")])
+        self.assertEqual(hidden[1]["targets"][0]["panelId"], hidden[0]["id"])
+
+    def test_layout_skips_disabled_readers_and_sensors(self) -> None:
+        import copy
+        readers = copy.deepcopy(self.LAYOUT_READERS)
+        readers["meter"]["enabled"] = False
+        readers["ch552"]["sensors"]["L2_Total"]["enabled"] = False
+        panels = self.layout_board([["L2", "L2_Total", "L3_Power"], ["Rack"]], readers=readers)
+        self.assertEqual(self.summary(panels)[:2], [("timeseries", "L2 U1, U2, U3", 0, 0, 24, 9),
+                                                    ("timeseries", "Rack", 0, 9, 24, 9)])
+
+    def test_layout_errors(self) -> None:
+        def fails(layout: object, message: str, readers: dict | None = None) -> None:
+            with self.assertRaisesRegex(ValueError, message):
+                self.layout_board(layout, readers=readers)
+
+        fails([["L2", "L2_Totl"]], r"line 1: unknown panel 'L2_Totl'.*L2, L2_Total, L3_Power, Rack")
+        fails([["L2:20", "L2_Total:10"]], "wider than 24 columns")
+        fails([["L2:20", "L2_Total", "Rack", "L3_Power", "L2 latest", "Rack latest"]], "wider than 24")
+        fails([["L2:30"]], "width of 'L2:30' must be 1 to 24")
+        fails([["L2"], ["L2"]], "line 2: 'L2' is already placed$")
+        fails([["Spare"]], "sensor 'Spare' has no plotted fields")
+        fails([[]], "a row needs at least one panel")
+        fails([{"row": ""}], "row needs a title")
+        fails([{"height": 0, "panels": ["L2"]}], "height must be a whole number")
+        fails([{"panel": ["L2"]}], "use a list of panels")
+        fails("L2", "layout must be a list of rows")
+
+        import copy
+        readers = copy.deepcopy(self.LAYOUT_READERS)
+        readers["ch552"]["sensors"]["Rack"]["title"] = "L2 U1, U2, U3"
+        fails([["L2", "Rack"]], r"'Rack' is already placed as 'L2' \(sensors with the same title", readers)
+        readers = copy.deepcopy(self.LAYOUT_READERS)
+        readers["meter"]["sensors"]["L2"] = readers["meter"]["sensors"].pop("L3_Power")
+        fails([["L2"]], "'L2' is a sensor of several readers; write ch552.L2 or meter.L2", readers)
+        panels = self.layout_board([["meter.L2", "ch552.L2 latest"]], others="hide", readers=readers)
+        self.assertEqual([p["title"] for p in panels], ["L3 power", "L2 U1, U2, U3 - latest"])
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "readers.yaml"
+            for dashboards, message in (
+                ({"Rak": {"layout": [["L2"]]}}, "dashboards: 'Rak' is not the dashboard of any reader"),
+                ({"Rack": {"layout": [["L2"]], "order": 1}}, "unknown setting"),
+                ({"Rack": {"others": "maybe"}}, "others must be show or hide"),
+                ([1], "dashboards must be a mapping"),
+            ):
+                path.write_text(yaml.safe_dump({"dashboards": dashboards, "readers": self.LAYOUT_READERS}))
+                with self.assertRaisesRegex(ValueError, message):
+                    manager.build_dashboards(path)
+
+    def test_validate_reports_layout_errors(self) -> None:
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "readers.yaml"
+            config = {"dashboards": {"Rack": {"layout": [["L2 latest", "L2"]], "others": "hide"}},
+                      "readers": self.LAYOUT_READERS}
+            path.write_text(yaml.safe_dump(config, sort_keys=False))
+            argv = ["reader_manager.py", "--validate", "--config", str(path), "--project-root", str(ROOT)]
+            out = io.StringIO()
+            with patch.object(sys, "argv", argv), redirect_stdout(out):
+                self.assertEqual(manager.main(), 0)
+            self.assertIn("OK dashboard Rack: layout, 2 panels", out.getvalue())
+            config["dashboards"]["Rack"]["layout"] = [["L9"]]
+            path.write_text(yaml.safe_dump(config, sort_keys=False))
+            err = io.StringIO()
+            with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()), redirect_stderr(err):
+                self.assertEqual(manager.main(), 1)
+            self.assertIn("FATAL: Dashboard 'Rack' layout line 1: unknown panel 'L9'", err.getvalue())
+
+    def test_configure_keeps_layout_rows_on_one_line(self) -> None:
+        text = manager_dump({"dashboards": {"Rack": {"layout": [
+            ["L2 latest", "L2_Total latest"], {"row": "Graphs"}, {"height": 4, "panels": ["L2"]}]}},
+            "readers": {}})
+        self.assertIn("      - [L2 latest, L2_Total latest]\n", text)
+        self.assertIn("      - {row: Graphs}\n", text)
+        self.assertIn("      - {height: 4, panels: [L2]}\n", text)
 
     def test_graph_query_uses_pushdown_filters(self) -> None:
         reader = {"measurement": "arduino_data", "setup": "ch552"}

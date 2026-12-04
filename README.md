@@ -291,7 +291,8 @@ Readers with the same `dashboard:` name share that dashboard, each as its own
 section. Readers without it go to **Serial Sensor Overview**. Dashboards no
 reader uses any more are removed. They are rebuilt from this file on `start`,
 `startservices`, and `resetscripts`; changes saved in Grafana to a generated
-dashboard are replaced then, so use **Save as** for a custom copy.
+dashboard are replaced then, so use **Save as** for a custom copy. To arrange
+the panels yourself, see [Arranging a dashboard](#arranging-a-dashboard-dashboards-and-layout).
 
 ### [7] Files: `outputs` and `output_basename`
 
@@ -332,6 +333,50 @@ install the Thorlabs/NI-VISA driver and add `visa_backend: "@ivi"` to `pm1xx:`.
 `configure` sets up a power-meter reader when you answer `pm` to **Device
 type** (meter, rate, wavelength, bandwidth, temperature), and `selftest` checks them against a simulated PM103. A ready-to-copy
 file with only the meter is `examples/pm103-power-meter.yaml`.
+
+### Arranging a dashboard: `dashboards:` and `layout`
+
+By default each reader is a section with every graph and its latest values side
+by side. To place the panels yourself, add a top-level `dashboards:` section
+(next to `defaults:` and `readers:`) and give the dashboard a `layout`. Each
+line of the layout is one row of panels across the screen:
+
+```yaml
+dashboards:
+  1OPC CH552:                       # the name used in the readers' dashboard:
+    layout:
+      - [L2 latest, L2_Total latest, L3 latest, L3_Total latest]   # 4 latest-values panels
+      - [L3_Power latest, L3_Temp latest, Rack latest]
+      - [L2, L2_Total]                                             # 2 graphs
+      - [L3:16, L3_Total:8]                                        # chosen widths
+      - {row: Power meter}                                         # a section header
+      - {height: 6, panels: [L3_Power, L3_Temp]}                   # a chosen height
+    others: show                    # show (default) or hide the panels not listed
+```
+
+| Write | Means |
+|---|---|
+| `L2` | the graph of sensor `L2` (sensors sharing a `title` are one graph; any of their names works) |
+| `L2 latest` | the latest-values panel of sensor `L2` |
+| `ch552.L2` | sensor `L2` of reader `ch552`, needed only when two readers on the dashboard have a sensor `L2` |
+| `L2:16` | 16 of the 24 columns; panels without a width share what is left equally |
+| `{row: Title}` | a collapsible section header; the rows below belong to it until the next header |
+| `{height: 6, panels: [...]}` | the row's height (default: 6 when the row has only latest-values panels, else 9) |
+| `"\| L2 latest \| L2_Total latest \|"` | the same row written with bars instead of brackets |
+
+- The names are **sensor names** from `sensors:`, not graph titles.
+- Panels not listed are added below the layout under their reader's section
+  header, so nothing disappears silently; `others: hide` leaves them out.
+- Panels of a disabled reader or sensor are skipped, and the row closes the gap,
+  so a reader can be switched off without editing the layout.
+- Without a layout, or with no `{row: ...}` lines, there are no section headers.
+  A latest-values panel shows the last value of its graph's query; if its graph
+  is under a different header (which could be collapsed), it runs its own short
+  query instead.
+- `validate` checks the layout: unknown names (it lists the valid ones), a panel
+  placed twice, rows wider than 24 columns, and a `dashboards:` name no reader
+  uses. A layout mistake never stops acquisition: on `start` or `resetscripts`
+  the launcher warns and keeps the previous dashboards.
 
 ### Applying a change
 
@@ -527,6 +572,9 @@ The dashboards are rebuilt from `readers.yaml` on `start`, `startservices`, and
   run of consecutive values). Sensors with the same `title` share one graph.
 - **`dashboard:`** puts a reader on a dashboard of that name; readers without it
   go to Serial Sensor Overview.
+- **`dashboards: <name>: layout:`** arranges the panels of one dashboard, mixing
+  readers in the same rows if you like
+  ([Arranging a dashboard](#arranging-a-dashboard-dashboards-and-layout)).
 
 ### A disabled sensor still needs its values in the line
 
