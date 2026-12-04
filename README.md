@@ -123,8 +123,8 @@ There are two live configuration files:
 
 | File | Purpose |
 |---|---|
-| `.env` | Generated image tags, Influx/Grafana credentials, org, default bucket, token, and retention |
-| `config/readers.yaml` | Reader enablement, port, baud, delimiter, power-meter settings (`pm1xx`), output mode, rotations, sample line, sensors, graph titles, dashboard names, fields, units, `plot`/`skip`, and optional numeric types |
+| `.env` | Generated image tags, Influx/Grafana credentials, org, default bucket, token, and retention; plus the passwords and URLs of guard actions, added with `./dashboard.sh secret NAME` |
+| `config/readers.yaml` | Reader enablement, port, baud, delimiter, power-meter settings (`pm1xx`), output mode, rotations, sample line, sensors, graph titles, dashboard names, fields, units, `plot`/`skip`, optional numeric types, dashboard layouts (`dashboards:`), and guards with their actions (`actions:`, `guards:`) |
 
 Do not edit generated `app/runtime/generated.linux.yaml`; it is recreated from
 `config/readers.yaml`.
@@ -137,8 +137,10 @@ The next section explains every setting with one complete example.
 
 This one example uses every main setting: two serial devices and a Thorlabs
 power meter, a tab separator, several graphs, values hidden from Grafana, an
-ignored value, and three dashboards. The `[n]` markers point to the
-explanations below. The same file is in `examples/complete-example.yaml`.
+ignored value, three dashboards (one with its panels arranged by a layout), and
+a guard that switches a netBooter outlet off when a current stays too high.
+The `[n]` markers point to the explanations below. The same file is in
+`examples/complete-example.yaml`.
 
 ```yaml
 defaults:
@@ -146,6 +148,20 @@ defaults:
   baudrate: 115200
   outputs: [csv, root]             # [7] files saved for every reader
   measurement: arduino_data
+
+dashboards:                        # [9] optional: arrange a dashboard's panels yourself
+  Current monitoring:
+    layout:
+      - [L2 latest, Rack latest]   # [9] row 1: the two latest-values panels
+      - [L2, Rack]                 # [9] row 2: the two graphs
+
+actions:                           # [10] what guards can do
+  rack_outlet5_off:
+    type: netbooter                # [10] Synaccess netBooter NP-05B outlet
+    host: 192.168.1.100
+    user: admin
+    password_env: PDU_PASSWORD     # [10] the .env line with the password (never written here)
+    outlet: 5
 
 readers:
   currentsensor:                   # [1] reader = one device on one serial port
@@ -171,6 +187,8 @@ readers:
         channels: 1
         fields:
           - {name: L2 Total, unit: A}             # value 4
+        guards:                    # [10] above 4 A for 5 s: switch outlet 5 off
+          - {field: L2 Total, above: 4, for_seconds: 5, do: [rack_outlet5_off], dry_run: true}
       Rack:
         enabled: true              # [4] its own graph, titled "Rack"
         channels: 3
@@ -221,10 +239,12 @@ readers:
 
 ```text
 Dashboards → Serial Sensors
-├── Current monitoring                            [6]
-│   └── currentsensor (/dev/ttyACM0)              [1]
-│        ├── graph "Line 2"  L2/L2 U1, L2/L2 U2, L2/L2 U3, L2T/L2 Total   + latest values  [4]
-│        └── graph "Rack"    Rack/Temp                                     + latest values  [4][5]
+├── Current monitoring                            [6], arranged by its layout [9]
+│   ├── row 1:  "Line 2 - latest"  |  "Rack - latest"
+│   └── row 2:  graph "Line 2"     |  graph "Rack"
+│        "Line 2" = L2/L2 U1, L2/L2 U2, L2/L2 U3, L2T/L2 Total        [4]
+│        "Rack"   = Rack/Temp                                          [4][5]
+│        red "Guard events" markers when the L2 Total guard trips      [10]
 ├── Laser                                         [6]
 │   └── laser_power (power meter auto)            [1][8]
 │        └── graph "Optical power"  PM103/power                            + latest values  [8]
@@ -240,7 +260,9 @@ Dashboards → Serial Sensors
 - `data/csv/scale_data_<time>.csv` with `raw` and `weight`;
 - `data/csv/laser_power_<time>.csv` and `data/root/laser_power_<time>.root` with
   `power` and `temperature`, plus `data/csv/laser_power_<time>_metadata.csv` with
-  the meter and its settings `[8]`.
+  the meter and its settings `[8]`;
+- `data/csv/current_data_guard_events.csv`: one line each time the L2 Total
+  guard trips or is back to normal `[10]`.
 
 ### [1] Readers: one per device
 
@@ -333,6 +355,23 @@ install the Thorlabs/NI-VISA driver and add `visa_backend: "@ivi"` to `pm1xx:`.
 `configure` sets up a power-meter reader when you answer `pm` to **Device
 type** (meter, rate, wavelength, bandwidth, temperature), and `selftest` checks them against a simulated PM103. A ready-to-copy
 file with only the meter is `examples/pm103-power-meter.yaml`.
+
+### [9] Panel layout: `dashboards:`
+
+Optional. Without it, each reader is a section with every graph and its latest
+values side by side. With `dashboards: <name>: layout:`, each line is a row of
+panels named by **sensor name**: `L2` is the graph, `L2 latest` its
+latest-values panel. Panels not listed are added below. Details:
+[Arranging a dashboard](#arranging-a-dashboard-dashboards-and-layout).
+
+### [10] Guards and actions: `actions:` and `guards:`
+
+Optional. `actions:` (top level) says what can be done, such as switching a
+netBooter outlet off; `guards:` under a sensor says when: here, once L2 Total has
+stayed above 4 A for 5 seconds. `dry_run: true` only logs "WOULD switch" until
+you remove it. The netBooter's password is not in this file: `password_env:
+PDU_PASSWORD` names the line of `.env` that holds it, stored with
+`./dashboard.sh secret PDU_PASSWORD`. Details: [Guards](#guards-act-when-a-value-stays-too-high-or-too-low).
 
 ### Arranging a dashboard: `dashboards:` and `layout`
 
@@ -462,7 +501,23 @@ and in `{result}`, and tried again at most once a minute.
 
 **Passwords and webhook URLs** stay in `.env`, never in `readers.yaml` (which
 is shared through git). `password_env:` / `url_env:` name the `.env` line, and
-you choose the name:
+you choose the name (letters, digits, `_`; for example `PDU_PASSWORD`,
+`NOTIFY_URL`, `LAB_CHAT_URL`). These are the settings that read from `.env`:
+
+| In | Setting | Holds |
+|---|---|---|
+| a `netbooter` action | `password_env` | the netBooter login password |
+| an `http` action | `url_env` | a URL that contains a key or token |
+| an `http` action | `password_env` | the password for its `user` (HTTP Basic login) |
+| a `notify` action, or a `notify:` block | `url_env` | the webhook URL (anyone with it can post to your channel) |
+| a `notify` action, or a `notify:` block | `password_env` | the password for its `user`, if the service needs one |
+
+A URL that is not secret can be written directly with `url:` instead of
+`url_env:`. Several actions can share one `.env` line, for example two outlets on
+the same netBooter. The launcher's own names (`INFLUX_...`, `GRAFANA_...`) cannot
+be used. Values may contain any character except a line break; `secret` writes
+values with spaces or `$ " # \ `` in single quotes, and refuses only a value
+that mixes `'` with those characters.
 
 ```bash
 ./dashboard.sh validate              # names every .env line that is still missing
@@ -695,6 +750,40 @@ plotted, but its values must still be in the serial line: the reader counts
 every field of every sensor. Remove the sensor if the device no longer sends
 those values.
 
+### What can I store with `./dashboard.sh secret`?
+
+The passwords and URLs that guard actions need, under the name you gave in
+`password_env:` or `url_env:` (see the table in
+[Guards](#guards-act-when-a-value-stays-too-high-or-too-low)): a netBooter
+password, a webhook URL, a password for an HTTP device. `validate` lists every
+name that is still missing; `credentials` shows which are set (names only); a
+second `secret` with the same name replaces the value. The InfluxDB and Grafana
+passwords are not set this way: `init` creates them.
+
+### A guard did not switch anything
+
+Look for `[GUARD]` lines in `./dashboard.sh logs` and in
+`data/csv/<output_basename>_guard_events.csv`. Then check: is `dry_run: true`
+still set (it only logs "WOULD switch")? Did every reading stay past the limit
+for the whole `for_seconds` (one normal reading restarts the count)? Is the limit
+in the field's unit? Does `./dashboard.sh selftest` say the action's login
+works? After a trip, the guard does nothing more until the value is back to
+normal, unless the outlet is switched on again while the value is still high.
+
+### Where are the logs saved?
+
+The reader logs are for watching the system live, not an archive:
+
+| Computer | Where | Kept until |
+|---|---|---|
+| Raspberry Pi / Linux | Docker's log of each reader container (`./dashboard.sh logs`) | `stop`, `restartall`, or `resetscripts` (they replace the containers) |
+| Mac / Windows | `app/runtime/logs/reader-manager.log` | the next `start` |
+
+What is kept permanently is in `data/` and InfluxDB: the CSV/ROOT files, the
+power meters' `_metadata.csv` files (including reconnections), and every guard
+event in `data/csv/<output_basename>_guard_events.csv` and the dashboards'
+"Guard events" markers.
+
 ### Short spikes disappear when I zoom out
 
 Over long time ranges each point of a graph is the last value of a time window,
@@ -794,6 +883,11 @@ existing installation to the new layout”.
 4. Verify selected CSV/ROOT files appear.
 5. Verify measurements in InfluxDB Data Explorer and history in Grafana.
 6. Monitor `docker system df`, `du -sh data`, and `df -h` on constrained hosts.
+7. If you use guards: `credentials` shows every action secret as set, `selftest`
+   reports each action OK, a test with `dry_run: true` showed the expected
+   "WOULD switch" line, and `dry_run` has been removed.
+8. Reader logs are not kept across restarts; the guard events and metadata in
+   `data/` are. Note anything you need from `logs` before `resetscripts`.
 
 See [VALIDATION.md](docs/VALIDATION.md) for what was tested in the delivery
 environment and which checks still require a target machine and real hardware.

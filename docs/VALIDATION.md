@@ -94,6 +94,13 @@ generated files in `app/runtime/`; `.gitignore` added; scaffold helpers removed)
 - Not yet checked on the Pi: a real NP-05B (the `$A5` answer format is taken
   from Synaccess documentation), real Docker mounts, and the Grafana annotation
   display.
+- Documentation brought up to date: the README's complete example now includes
+  a layout ([9]) and a guard ([10]) and `examples/complete-example.yaml` is
+  rebuilt from it (validated, dashboards checked); a table of the settings that
+  read from `.env`; common questions on `secret`, guards that do not switch, and
+  where logs are kept; `env.example`, the starter's comments, and the guide's
+  command tables, function maps, troubleshooting, limitations, and acceptance
+  steps.
 
 ## 2026-12-04 update: faster dashboards and `dashboards: layout`
 

@@ -1,7 +1,10 @@
 # The complete example from README.md ("A complete readers.yaml, explained").
 # Three devices (two serial, one Thorlabs power meter), a tab separator, several
-# graphs, plot: false, skip: true, and three Grafana dashboards. The [n] markers
-# match the explanations in README.md.
+# graphs, plot: false, skip: true, three Grafana dashboards (one arranged with a
+# layout), and a guard that switches a netBooter outlet off (dry run). The [n]
+# markers match the explanations in README.md.
+# The guard's action needs the netBooter password in .env:
+#   ./dashboard.sh secret PDU_PASSWORD
 # To use: cp examples/complete-example.yaml config/readers.yaml, set each port:,
 # then ./dashboard.sh validate, ./dashboard.sh selftest, ./dashboard.sh resetscripts
 
@@ -10,6 +13,20 @@ defaults:
   baudrate: 115200
   outputs: [csv, root]             # [7] files saved for every reader
   measurement: arduino_data
+
+dashboards:                        # [9] optional: arrange a dashboard's panels yourself
+  Current monitoring:
+    layout:
+      - [L2 latest, Rack latest]   # [9] row 1: the two latest-values panels
+      - [L2, Rack]                 # [9] row 2: the two graphs
+
+actions:                           # [10] what guards can do
+  rack_outlet5_off:
+    type: netbooter                # [10] Synaccess netBooter NP-05B outlet
+    host: 192.168.1.100
+    user: admin
+    password_env: PDU_PASSWORD     # [10] the .env line with the password (never written here)
+    outlet: 5
 
 readers:
   currentsensor:                   # [1] reader = one device on one serial port
@@ -35,6 +52,8 @@ readers:
         channels: 1
         fields:
           - {name: L2 Total, unit: A}             # value 4
+        guards:                    # [10] above 4 A for 5 s: switch outlet 5 off
+          - {field: L2 Total, above: 4, for_seconds: 5, do: [rack_outlet5_off], dry_run: true}
       Rack:
         enabled: true              # [4] its own graph, titled "Rack"
         channels: 3

@@ -1294,6 +1294,14 @@ Main top-level JSON values:
 | `panels` | `row`, `timeseries`, and `stat` panels as described above; `gridPos` places them on Grafana's 24-column grid |
 | `description`, `tags` | Marks the dashboard as generated |
 
+### Guard event markers
+
+When a reader on a dashboard has guards, the generated dashboard gets one
+annotation query, "Guard events": the `guard_events` points those readers write
+(field `text`, filtered by their `setup`), shown as red markers on every graph
+with the event text. Dashboards without guards have no annotations, exactly as
+before.
+
 ### Several dashboards: `dashboard:`
 
 Each reader's graphs go to the dashboard named by its `dashboard` setting.
@@ -1438,7 +1446,8 @@ The Windows equivalent is:
 | `logs` | Follows reader logs | No |
 | `alllogs` | Follows readers + InfluxDB + Grafana logs | No |
 | `status` | Shows running containers/processes | No |
-| `credentials` | Displays URLs and credentials from `.env` | No |
+| `credentials` | Displays URLs and credentials from `.env`, and which guard-action secrets are set (names only) | No |
+| `secret NAME` | Stores a guard action's password or URL in `.env` without echoing it | No |
 | `retention` | Applies `.env` retention to the existing default bucket | May delete old data later if retention is shortened |
 | `wipedatabase` | Deletes InfluxDB/Grafana volumes; keeps `.env`, `readers.yaml`, and local CSV/ROOT files | **Yes: database and Grafana state** |
 | `freshinstall` | Removes runtime state and restores clean reader configuration but preserves local `data/` files | **Yes: database and Grafana state** |
@@ -1624,6 +1633,9 @@ For another physical port, create/enable another entry such as `scale:` or `opc4
 | Files fill the SD card | Check `du -sh data/csv data/root`; reduce retention/archival period or use an external HDD workflow |
 | Dashboard page works but serial reader does not | `startservices` is intentionally database-only; run `start` after hardware is ready |
 | Need a clean retry without losing measurements | Use `restartall`, not `wipedatabase` |
+| `validate` says "Not set in .env" | `./dashboard.sh secret NAME` for each name it lists |
+| A guard did not switch | `[GUARD]` lines in `logs`; `data/csv/<basename>_guard_events.csv`; `dry_run` still set; `selftest` for the action's login |
+| Old log lines are gone | Reader logs last until the next `stop`/`restartall`/`resetscripts` (Linux) or `start` (macOS/Windows); data, metadata, and guard events are kept in `data/` and InfluxDB |
 
 Useful commands:
 
@@ -1667,6 +1679,10 @@ Use this mapping:
 | Value separator, hidden or ignored columns | `delimiter`, `plot: false`, `skip: true` in `config/readers.yaml` |
 | Reader parser behavior | `app/reader/reader.py` only when the flat line protocol itself changes |
 | Multiple physical devices | Add/configure another reader entry in `config/readers.yaml` |
+| Panel arrangement of a dashboard | `dashboards: <name>: layout:` in `config/readers.yaml` |
+| Switch an outlet or send a message when a value is too high/low | `actions:` and a sensor's `guards:` in `config/readers.yaml` |
+| A password or URL for an action | `./dashboard.sh secret NAME` (stored in `.env`, named by `password_env:`/`url_env:`) |
+| A script for a `command` action | `scripts/` |
 
 That separation is the central design choice: YAML describes the acquisition layout, `.env` describes protected service configuration, launchers manage lifecycle, and Python stays general.
 
@@ -1924,6 +1940,15 @@ readers:
 
 YAML indentation defines nesting. Use spaces, not tabs, for indentation (tab-separated *device data* is handled by `delimiter: tab`). Here, `defaults` applies to every reader unless a reader overrides a setting. Under `readers`, `rtd` is an identifier chosen by you. It corresponds to one serial port and one incoming line.
 
+The file has up to four top-level sections, in any order:
+
+| Section | Required | Holds |
+|---|---|---|
+| `readers:` | yes | one entry per device; under each, `sensors:` with `fields:` and optional `guards:` |
+| `defaults:` | no | settings every reader inherits |
+| `dashboards:` | no | `layout:` (and `others:`) per dashboard name (section 11) |
+| `actions:` | no | named actions that guards run (section 24, `actions.py`) |
+
 ### The difference between reader, sensor, and field
 
 ```text
@@ -2035,7 +2060,9 @@ On Linux the same validated configuration is converted into `generated.linux.yam
 | `reader_program` | Chooses packaged reader executable when available or the current Python interpreter/source file otherwise. |
 | `configure` | Interactive editor for enabling readers and selecting port, baud, outputs, and rotation; it writes the one `readers.yaml`. |
 | `compose_overlay` | Serializes one Linux Compose service per enabled reader, including device mapping, mounts, labels, environment, dependencies, and command arguments. |
-| `run_self_tests` | Invokes each reader in self-test mode against its configured sample without opening hardware/InfluxDB. |
+| `run_self_tests` | Invokes each reader in self-test mode against its configured sample without opening hardware/InfluxDB, then `test_actions`. |
+| `test_actions` | Checks each action used by a guard of an enabled reader without switching or sending (netBooter `$A5`, TCP connect for http/notify, program exists for command); unused actions are listed as such. |
+| `load_specs` (guards) | Parses `actions:` once and each enabled reader's guards; sets `has_guards`/`uses_commands` on the `ReaderSpec`; fails when a `.env` name used by those guards is missing. |
 | `run_manager` | Desktop supervisor: starts one child per enabled reader, monitors exits, restarts unexpected failures, and stops children during shutdown. |
 | nested `start` | Creates one concrete child process with inherited Influx environment and controlled stdout/stderr. |
 | `build_parser` | Defines manager CLI modes (`--validate`, `--configure`, `--print-compose`, `--self-test`, `--run`, etc.). |
@@ -2246,8 +2273,10 @@ On Windows a packaged `app/reader/bin/reader.exe` may be used when supplied; oth
 | `Set-BucketRetention` | Applies the current `.env` retention to an existing default bucket through Influx CLI. |
 | `Restart-Readers` | Regenerates the dashboards and restarts only host acquisition processes. |
 | `Update-Dashboard` | Runs the manager with `--write-dashboards grafana\dashboards`; on failure it only warns and keeps the previous dashboards. |
-| `Show-Status`, `Show-Logs`, `Show-Credentials` | Read-only operational inspection. |
-| `Invoke-SelfTest` | Runs all enabled reader self-tests. |
+| `Show-Status`, `Show-Logs`, `Show-Credentials` | Read-only operational inspection; `Show-Credentials` ends with `Show-ActionSecrets`. |
+| `Get-ActionSecretNames`, `Show-ActionSecrets` | List the `.env` names guard actions use and whether each is set. |
+| `Set-Secret`, `ConvertFrom-SecureText` | `secret NAME`: read the value twice with `Read-Host -AsSecureString`, apply the same quoting rules as the Bash launcher, and rewrite `.env` as UTF-8 without BOM. |
+| `Invoke-SelfTest` | Runs all enabled reader self-tests and the guard-action checks. |
 | `Clear-Database` | Implements exact-confirmation `wipedatabase`, retaining `.env`, YAML and local files. |
 | `Invoke-FreshInstall` | Implements broad clean deployment state while preserving `data/`. |
 | `Show-Help` and final `switch` | Describe and dispatch the validated command parameter. |
@@ -2403,7 +2432,9 @@ change. A new Python dependency goes in `app/reader/requirements.txt`.
 | `app/runtime/generated.linux.yaml` | Generated Compose reader overlay | Never manually |
 | `data/csv/` | CSV acquisition files | Data only |
 | `data/root/` | ROOT acquisition files | Data only |
-| `app/runtime/logs/` | Manager/readers console logs on host systems | Inspect only |
+| `app/runtime/logs/` | Manager/readers console logs on host systems (emptied at each `start`) | Inspect only |
+| `scripts/` | Your programs for guard actions of `type: command`; mounted read-only into reader containers that use them | Yes, your own scripts |
+| `data/csv/<basename>_guard_events.csv` | One row per guard event (trip, on again, normal, error) | Data only |
 | `app/grafana/provisioning/` | Datasource and dashboard-provider definitions | Rarely |
 | `app/grafana/dashboards/` | Dashboard JSON generated from `readers.yaml` (generated files are ignored by git) | Do not edit; use Grafana **Save as** or add another JSON file |
 | `app/reader/Dockerfile` | Repeatable Linux/RPi reader image | Only dependency/runtime changes |
@@ -2549,8 +2580,10 @@ The Bash launcher is a small command-line program. Its final `case` statement ma
 | `status` | Displays Compose status plus host-manager PID when applicable | Shows which components are actually running |
 | `reader_logs` | Follows only generated reader container logs or host manager log | Focused diagnosis for acquisition problems |
 | `all_logs` | Follows all Compose logs | Diagnoses database, Grafana, and readers together |
-| `credentials` | Displays local URLs/credentials and token file location | Avoids hunting through `.env` |
-| `self_test` | Uses `sample_line` to test configuration and selected CSV/ROOT writers | Verifies output before opening real hardware |
+| `credentials` | Displays local URLs/credentials and token file location, then `action_secrets_status` | Avoids hunting through `.env` |
+| `action_secret_names`, `action_secrets_status` | Collect the names given by `password_env:`/`url_env:` in `readers.yaml` (comment lines ignored) and report each as set or NOT SET | Shows what guards still need without printing any value |
+| `set_secret` | `secret NAME`: checks the name (not a launcher-managed one), reads the value twice without echo (or once from a pipe), single-quotes values with spaces or `$ " # \ `` and refuses one that mixes them with `'`, rewrites `.env` with mode 600 | Keeps passwords out of `readers.yaml`, the shell history, and Compose interpolation |
+| `self_test` | Uses `sample_line` to test configuration and selected CSV/ROOT writers, then checks the guard actions (`test_actions`) | Verifies output and action logins before opening real hardware; nothing is switched or sent |
 | `wipe_database` | Requires `WIPE DATABASE`, stops/removes only Docker volumes | Intentional database/dashboard wipe; `.env`, YAML, and local files remain |
 | `fresh_install` | Requires `FRESH INSTALL`, removes project runtime state and restores `readers.yaml` template while keeping `data/` | Safe preparation of a reused machine for a new setup |
 | `help_text` | Prints command usage | Documents the exact supported CLI |
@@ -2792,6 +2825,15 @@ safe basenames, explicit retention, and guarded destructive operations.
 - PyInstaller binaries must be built/tested on their target operating system.
 - The stored timestamp is host reception UTC; the current protocol has no
   device timestamp.
+- Guards are a software interlock that only switches off: if the computer, its
+  network, or the reader stops, nothing trips. Hardware protection stays the
+  safety layer. The netBooter `$A5` answer format follows Synaccess
+  documentation and must be confirmed with `selftest` on the real device.
+- Reader console logs are not archived: on Linux they belong to the reader
+  containers, which `stop`/`restartall`/`resetscripts` replace, and Docker's
+  default log driver has no size limit; on macOS/Windows the manager log is
+  emptied at each `start`. Guard events, power-meter metadata, and data files
+  are the permanent record.
 - CSV flushes every valid row for recoverability. Very high-rate/kHz acquisition
   requires target benchmarking and may need deliberate buffering/binary input.
 
@@ -2805,7 +2847,11 @@ safe basenames, explicit retention, and guarded destructive operations.
    Influx Data Explorer, and Grafana history.
 6. Add remaining devices one at a time, keeping ports/basenames unique.
 7. Test `resetscripts`, `stop`, `start`, and `restartall` with nonvaluable data.
-8. Do not test `wipedatabase` against valuable database/dashboard state.
+8. For guards: store each secret (`secret NAME`), confirm `selftest` reports the
+   actions OK, trip each guard once with `dry_run: true` (temporarily lower
+   limit), check the log line, the events file, and the dashboard marker, then
+   remove `dry_run` and confirm one real switch on a harmless load.
+9. Do not test `wipedatabase` against valuable database/dashboard state.
 
 ---
 

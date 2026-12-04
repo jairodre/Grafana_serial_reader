@@ -15,7 +15,7 @@ cp examples/current-sensor-tab-11-values.yaml config/readers.yaml
 
 | File | What it shows |
 |---|---|
-| `complete-example.yaml` | The example explained in the main `README.md`: two serial devices and a Thorlabs power meter, a tab separator, several graphs with `title`, `plot: false`, `skip: true`, and three dashboards. Start here to learn the settings. |
+| `complete-example.yaml` | The example explained in the main `README.md`: two serial devices and a Thorlabs power meter, a tab separator, several graphs with `title`, `plot: false`, `skip: true`, three dashboards (one arranged with `dashboards: layout:`), and a guard that switches a netBooter outlet off (`dry_run`; needs `./dashboard.sh secret PDU_PASSWORD`). Start here to learn the settings. |
 | `readers.starter.yaml` | The default setup: one generic reader `device1` with four fields, disabled until you run `configure` or edit it. `freshinstall` resets `config/readers.yaml` to this file. |
 | `rtd-8-values.yaml` | The RTD board: 8 comma-separated values (ADC count, ratio, resistance, temperatures, fault code) in one graph. |
 | `current-sensor-tab-11-values.yaml` | One device, 11 tab-separated values grouped into three graphs with `title`; two unused columns ignored with `skip: true`. |

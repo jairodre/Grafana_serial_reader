@@ -25,6 +25,9 @@ defaults:
 # To arrange a dashboard's panels yourself, add a top-level `dashboards:` section with
 # a `layout:` (rows of sensor names; "Name latest" = its latest values): see
 # examples/dashboard-layout.yaml.
+# To switch a PDU outlet off (or send a message) when a value stays too high or too low,
+# add a top-level `actions:` section and `guards:` under the sensor: see
+# examples/guards-and-actions.yaml.
 # delimiter can also be set per reader; write tabs in sample_line as \t inside quotes.
 readers:
   device1:
