@@ -1006,7 +1006,7 @@ def self_test(args: argparse.Namespace) -> int:
 
 
 def default_project_dir() -> Path:
-    """Project folder when run from source (app/reader/serial_reader.py); defaults only."""
+    """Project folder when run from source (app/reader/reader.py); defaults only."""
     here = Path(__file__).resolve()
     return here.parents[2] if len(here.parents) > 2 else here.parent
 

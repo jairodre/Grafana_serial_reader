@@ -10,7 +10,7 @@ python -m venv (Join-Path $BuildDir "venv")
 $Python = Join-Path $BuildDir "venv\Scripts\python.exe"
 & $Python -m pip install --upgrade pip
 & $Python -m pip install --requirement (Join-Path $ReaderDir "requirements-build.txt")
-foreach ($Pair in @(@("serial_reader", "serial-reader"), @("reader_manager", "reader-manager"))) {
+foreach ($Pair in @(@("reader", "reader"), @("reader_manager", "reader-manager"))) {
     & $Python -m PyInstaller --clean --onefile --name $Pair[1] `
         --distpath (Join-Path $ReaderDir "bin") --workpath (Join-Path $BuildDir "work") --specpath $BuildDir `
         --paths $ReaderDir --hidden-import pm1xx --hidden-import pyvisa_py `
@@ -18,4 +18,4 @@ foreach ($Pair in @(@("serial_reader", "serial-reader"), @("reader_manager", "re
         (Join-Path $ReaderDir "$($Pair[0]).py")
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed for $($Pair[0])." }
 }
-Write-Host "Built app\reader\bin\serial-reader.exe and app\reader\bin\reader-manager.exe"
+Write-Host "Built app\reader\bin\reader.exe and app\reader\bin\reader-manager.exe"

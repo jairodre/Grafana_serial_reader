@@ -1,6 +1,7 @@
 # The complete example from README.md ("A complete readers.yaml, explained").
-# Two devices, a tab separator, several graphs, plot: false, skip: true, and
-# two Grafana dashboards. The [n] markers match the explanations in README.md.
+# Three devices (two serial, one Thorlabs power meter), a tab separator, several
+# graphs, plot: false, skip: true, and three Grafana dashboards. The [n] markers
+# match the explanations in README.md.
 # To use: cp examples/complete-example.yaml config/readers.yaml, set each port:,
 # then ./dashboard.sh validate, ./dashboard.sh selftest, ./dashboard.sh resetscripts
 
@@ -59,3 +60,22 @@ readers:
         fields:
           - {name: raw, type: int, unit: count, plot: false}   # [5] file only
           - {name: weight, unit: g}
+
+  laser_power:                     # [1] a third device: a Thorlabs power meter on USB
+    enabled: true
+    port: auto                     # [8] the only connected meter, or its serial number
+    output_basename: laser_power
+    setup: laser_setup
+    dashboard: Laser               # [6] its own Grafana dashboard
+    pm1xx:                         # [8] makes this a power-meter reader
+      sample_rate_hz: 10           # [8] readings per second
+      wavelength_nm: 1470          # [8] set on the meter when it connects
+      bandwidth: high              # [8] high or low
+    sensors:
+      PM103:
+        enabled: true
+        title: Optical power
+        channels: 2
+        fields:
+          - {name: power, unit: W}                      # [8] MEAS:POW?
+          - {name: temperature, unit: C, plot: false}   # [8] head temperature, files only

@@ -13,7 +13,7 @@ import uproot
 # Tests live in app/tests/: ROOT is the project folder, APP its app/ folder.
 ROOT = Path(__file__).resolve().parents[2]
 APP = ROOT / "app"
-SPEC = importlib.util.spec_from_file_location("serial_reader", APP / "reader" / "serial_reader.py")
+SPEC = importlib.util.spec_from_file_location("reader", APP / "reader" / "reader.py")
 assert SPEC and SPEC.loader
 reader = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = reader

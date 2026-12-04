@@ -1,8 +1,8 @@
 # Serial Sensor Dashboard
 
 This project reads one or more flat numeric serial streams (comma, tab,
-semicolon, or space separated),
-writes them to InfluxDB, displays them in a provisioned Grafana dashboard, and
+semicolon, or space separated) and Thorlabs PM100/PM103/PM400 power meters on
+USB, writes them to InfluxDB, displays them in generated Grafana dashboards, and
 optionally saves CSV files, ROOT files, or both.
 
 The complete installation, architecture, source-code, Docker, YAML, JSON,
@@ -12,12 +12,12 @@ technical source of truth for this project.
 
 ## Runtime by platform
 
-| Platform | InfluxDB/Grafana | Serial readers |
+| Platform | InfluxDB/Grafana | Readers (serial devices and power meters) |
 |---|---|---|
-| Linux | Docker | Docker, one container per enabled port |
-| 64-bit Raspberry Pi OS | Docker | Docker, one container per enabled port |
-| macOS | Docker Desktop | Host process per enabled `/dev/cu.*` port |
-| Windows | Docker Desktop | Host process per enabled COM port |
+| Linux | Docker | Docker, one container per enabled reader |
+| 64-bit Raspberry Pi OS | Docker | Docker, one container per enabled reader |
+| macOS | Docker Desktop | Host process per enabled `/dev/cu.*` port or power meter |
+| Windows | Docker Desktop | Host process per enabled COM port or power meter |
 
 macOS/Windows need Python 3.10+ unless packaged reader binaries are present.
 Linux/Raspberry Pi do not need host Python.
@@ -115,7 +115,7 @@ There are two live configuration files:
 | File | Purpose |
 |---|---|
 | `.env` | Generated image tags, Influx/Grafana credentials, org, default bucket, token, and retention |
-| `config/readers.yaml` | Reader enablement, port, baud, delimiter, output mode, rotations, sample line, sensors, graph titles, dashboard names, fields, units, `plot`/`skip`, and optional numeric types |
+| `config/readers.yaml` | Reader enablement, port, baud, delimiter, power-meter settings (`pm1xx`), output mode, rotations, sample line, sensors, graph titles, dashboard names, fields, units, `plot`/`skip`, and optional numeric types |
 
 Do not edit generated `app/runtime/generated.linux.yaml`; it is recreated from
 `config/readers.yaml`.
@@ -126,10 +126,10 @@ The next section explains every setting with one complete example.
 
 ## A complete `readers.yaml`, explained
 
-This one example uses every main setting: two devices, a tab separator, several
-graphs, values hidden from Grafana, an ignored value, and two dashboards. The
-`[n]` markers point to the explanations below. The same file is in
-`examples/complete-example.yaml`.
+This one example uses every main setting: two serial devices and a Thorlabs
+power meter, a tab separator, several graphs, values hidden from Grafana, an
+ignored value, and three dashboards. The `[n]` markers point to the
+explanations below. The same file is in `examples/complete-example.yaml`.
 
 ```yaml
 defaults:
@@ -187,6 +187,25 @@ readers:
         fields:
           - {name: raw, type: int, unit: count, plot: false}   # [5] file only
           - {name: weight, unit: g}
+
+  laser_power:                     # [1] a third device: a Thorlabs power meter on USB
+    enabled: true
+    port: auto                     # [8] the only connected meter, or its serial number
+    output_basename: laser_power
+    setup: laser_setup
+    dashboard: Laser               # [6] its own Grafana dashboard
+    pm1xx:                         # [8] makes this a power-meter reader
+      sample_rate_hz: 10           # [8] readings per second
+      wavelength_nm: 1470          # [8] set on the meter when it connects
+      bandwidth: high              # [8] high or low
+    sensors:
+      PM103:
+        enabled: true
+        title: Optical power
+        channels: 2
+        fields:
+          - {name: power, unit: W}                      # [8] MEAS:POW?
+          - {name: temperature, unit: C, plot: false}   # [8] head temperature, files only
 ```
 
 **What it produces in Grafana**
@@ -197,27 +216,36 @@ Dashboards → Serial Sensors
 │   └── currentsensor (/dev/ttyACM0)              [1]
 │        ├── graph "Line 2"  L2/L2 U1, L2/L2 U2, L2/L2 U3, L2T/L2 Total   + latest values  [4]
 │        └── graph "Rack"    Rack/Temp                                     + latest values  [4][5]
+├── Laser                                         [6]
+│   └── laser_power (power meter auto)            [1][8]
+│        └── graph "Optical power"  PM103/power                            + latest values  [8]
 └── Scale                                         [6]
     └── scale (/dev/ttyUSB0)                      [1]
          └── graph "Weight"  Scale/weight                                  + latest values
 ```
 
-**What it saves to files** `[7]`: `data/csv/current_data_<time>.csv` and
-`data/root/current_data_<time>.root` with 6 columns (L2 U1 … Vref; `spare` is
-dropped), and `data/csv/scale_data_<time>.csv` with `raw` and `weight`.
+**What it saves to files** `[7]`:
+
+- `data/csv/current_data_<time>.csv` and `data/root/current_data_<time>.root` with
+  6 columns (L2 U1 … Vref; `spare` is dropped);
+- `data/csv/scale_data_<time>.csv` with `raw` and `weight`;
+- `data/csv/laser_power_<time>.csv` and `data/root/laser_power_<time>.root` with
+  `power` and `temperature`, plus `data/csv/laser_power_<time>_metadata.csv` with
+  the meter and its settings `[8]`.
 
 ### [1] Readers: one per device
 
-Each entry under `readers:` is one device on one serial port (`port:`,
-`baudrate:`). It runs as its own process or container and appears as its own
-section in Grafana. A new device means a new reader.
+Each entry under `readers:` is one device: a serial device on its port (`port:`,
+`baudrate:`), or a Thorlabs power meter on USB (`pm1xx:`, see [8]). It runs as
+its own process or container and appears as its own section in Grafana. A new
+device means a new reader.
 
 ### [2] Separator: `delimiter`
 
 How values are separated in the line: `comma` (default), `tab`, `semicolon`,
 `space`, `auto` (detects tab, comma, or semicolon per line), or one symbol such
 as `|`. Set it under `defaults:` for all readers or on one reader. In
-`sample_line`, write a tab as `\t` inside double quotes.
+`sample_line`, write a tab as `\t` inside double quotes. Power meters do not use it.
 
 ### [3] Fields: one per value, in order
 
@@ -241,7 +269,7 @@ sensors. Legend names are `sensor/channel`, such as `L2T/L2 Total`.
 | Setting | Must be in the line | Saved to CSV/ROOT | Shown in Grafana |
 |---|---|---|---|
 | (none) | yes | yes | yes |
-| `plot: false` (`Vref`, `raw`) | yes | yes | no |
+| `plot: false` (`Vref`, `raw`, `temperature`) | yes | yes | no |
 | `skip: true` (`spare`) | yes, not checked | no | no |
 | sensor `enabled: false` | yes, for each of its fields | no | no |
 
@@ -263,79 +291,48 @@ for Grafana is always written). `output_basename` is the file-name prefix in
 `data/csv/` and `data/root/`; `csv_rotate_hours` / `root_rotate_hours` start a new
 file after that many hours (`0` = never).
 
+### [8] Thorlabs power meters: `pm1xx`
+
+A reader with a `pm1xx:` block reads a Thorlabs PM100, PM103, or PM400-family
+power meter over USB, using the same commands as
+[pm1xx_datalogger](https://github.com/jairodre/pm1xx_datalogger). Instead of
+reading lines, it asks the meter for each field `sample_rate_hz` times per second.
+
+| Setting | Meaning |
+|---|---|
+| `port` | `auto` (default): the only connected meter. With several meters, each reader gets its meter's serial number, such as `P0044739`. Not a `/dev` path. |
+| `pm1xx.sample_rate_hz` | Readings per second (default 10); the log warns if the meter cannot keep up |
+| `pm1xx.wavelength_nm` | Set on the meter when it connects; left out = keep the meter's setting |
+| `pm1xx.bandwidth` | `high` or `low`; left out = unchanged |
+| fields | `power` (W) and/or `temperature` (°C, saved only when the sensor head has a temperature sensor, otherwise `nan`). Without `sensors:`, one `power` field in a graph "Optical power" |
+
+`delimiter`, `baudrate`, and `sample_line` do not apply to power meters.
+
+Next to each data file, `<data file>_metadata.csv` (`key,value` rows) records
+when the file started and the meter connected, the meter model, serial number,
+firmware, VISA address, sensor head, the requested and actual wavelength and
+bandwidth, range mode, sample rate, and whether temperature is supported. The
+ROOT file carries the same metadata. A new data file (rotation or restart) gets
+its own metadata file. If the meter is unplugged, the reader keeps retrying,
+continues in the same files, and adds a `reconnected_utc` line.
+
+On the Raspberry Pi and the Mac nothing extra is installed (libusb comes with the
+Python packages); `./dashboard.sh start` warns if a power-meter reader is enabled
+but no Thorlabs USB device is plugged in. On Windows, if the meter is not found,
+install the Thorlabs/NI-VISA driver and add `visa_backend: "@ivi"` to `pm1xx:`.
+`configure` asks the meter, rate, wavelength, and bandwidth for power-meter
+readers, and `selftest` checks them against a simulated PM103. A ready-to-copy
+file with only the meter is `examples/pm103-power-meter.yaml`.
+
 ### Applying a change
 
 ```bash
-./dashboard.sh validate        # checks the file, without opening any port
-./dashboard.sh selftest        # parses each sample_line and writes test files
+./dashboard.sh validate        # checks the file, without opening any port or meter
+./dashboard.sh selftest        # parses each sample_line (power meters: a simulated meter) and writes test files
 ./dashboard.sh resetscripts    # restarts the readers and rebuilds the dashboards
 ```
 
 Grafana shows the new dashboards within about 30 seconds.
-
-## Thorlabs power meters (PM100, PM103, PM400)
-
-A Thorlabs power meter on USB is one more reader in `config/readers.yaml`. The
-`pm1xx:` block makes the reader ask the meter for a reading at a fixed rate
-instead of reading lines from a serial port. The commands follow
-[pm1xx_datalogger](https://github.com/jairodre/pm1xx_datalogger).
-
-```yaml
-readers:
-  laser_power:
-    enabled: true
-    port: auto                 # the only connected meter, or its serial number (P0044739)
-    dashboard: Laser           # optional, as for any reader
-    setup: laser_setup
-    output_basename: laser_power
-    pm1xx:
-      sample_rate_hz: 10       # readings per second
-      wavelength_nm: 1470      # set on the meter when it connects
-      bandwidth: high          # high or low
-    sensors:
-      PM103:
-        enabled: true
-        title: Optical power
-        channels: 2
-        fields:
-          - {name: power, unit: W}
-          - {name: temperature, unit: C, plot: false}   # only if the sensor head reports it
-```
-
-- `port:` is not a `/dev` path: the meter is found on USB. With several meters
-  connected, give each reader its meter's serial number.
-- Fields must be named `power` and/or `temperature`. Without `sensors:`, the
-  reader logs `power` in W in a graph titled "Optical power".
-- `delimiter`, `baudrate`, and `sample_line` do not apply to power meters.
-- Leaving out `wavelength_nm` or `bandwidth` keeps the meter's current setting.
-
-**Files.** Next to each data file, a metadata file with the same name plus
-`_metadata` records the meter and its settings:
-
-```text
-data/csv/laser_power_20261203T175300_123456Z.csv            timestamp_utc, timestamp_ns, PM103.power, PM103.temperature
-data/csv/laser_power_20261203T175300_123456Z_metadata.csv   key,value rows:
-    data_file, file_started_utc, reader, setup, measurement, fields,
-    meter_connected_utc, meter_model, meter_serial, meter_firmware, visa_resource,
-    sensor_head, wavelength_nm_requested, wavelength_nm_set, bandwidth_requested,
-    bandwidth_set, bandwidth_readback, range_mode, sample_rate_hz,
-    temperature_supported, and a reconnected_utc line after each reconnect
-```
-
-The ROOT file carries the same metadata. A new data file (rotation or restart)
-gets its own metadata file. If the meter is unplugged, the reader keeps
-retrying and continues in the same files when it is back.
-
-**Platforms.** The reader uses `pyvisa` with `pyvisa-py`; libusb comes with the
-`libusb-package` Python package, so nothing else is installed on the Raspberry
-Pi or the Mac. On the Pi the reader container gets the USB bus, and
-`./dashboard.sh start` warns if no Thorlabs device is plugged in. On Windows the
-meter is reached as in pm1xx_datalogger; if it is not found, install the
-Thorlabs/NI-VISA driver and set `visa_backend: "@ivi"` in the `pm1xx:` block.
-
-**Without the meter.** `./dashboard.sh selftest` uses a simulated PM103 and
-writes test data and metadata files, so the settings can be checked before the
-meter is connected. A ready-to-copy file is `examples/pm103-power-meter.yaml`.
 
 ## Daily commands
 
@@ -393,7 +390,7 @@ lab-dashboard/
 │
 └── app/                     DON'T TOUCH   code and files the system creates
     ├── compose.yaml              InfluxDB + Grafana services
-    ├── reader/                   serial_reader.py, reader_manager.py, pm1xx.py, Dockerfile, requirements
+    ├── reader/                   reader.py, reader_manager.py, pm1xx.py, Dockerfile, requirements
     │   └── bin/                  optional packaged macOS/Windows programs
     ├── grafana/
     │   ├── provisioning/         datasource + dashboard-folder registration

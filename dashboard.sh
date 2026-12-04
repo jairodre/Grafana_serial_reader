@@ -130,14 +130,14 @@ host_ports() {
 }
 
 prepare_host_python() {
-    if [[ -x "$READER_DIR/bin/reader-manager-macos" && -x "$READER_DIR/bin/serial-reader-macos" ]]; then return; fi
+    if [[ -x "$READER_DIR/bin/reader-manager-macos" && -x "$READER_DIR/bin/reader-macos" ]]; then return; fi
     have python3 || die "Python 3.10+ is required unless packaged macOS readers are in app/reader/bin."
     [[ -d "$VENV_DIR" ]] || python3 -m venv "$VENV_DIR"
     "$VENV_DIR/bin/python" -m pip install --disable-pip-version-check --requirement "$READER_DIR/requirements.txt"
 }
 
 manager_command() {
-    if [[ -x "$READER_DIR/bin/reader-manager-macos" && -x "$READER_DIR/bin/serial-reader-macos" ]]; then
+    if [[ -x "$READER_DIR/bin/reader-manager-macos" && -x "$READER_DIR/bin/reader-macos" ]]; then
         printf '%s\n' "$READER_DIR/bin/reader-manager-macos"
     else
         printf '%s\n' "$VENV_DIR/bin/python" "$READER_DIR/reader_manager.py"

@@ -18,7 +18,7 @@ a short entry point and quick command reference.
 - [Complete Grafana datasource/provider/JSON dashboard chain](#11-how-grafana-is-created-and-how-the-plot-works)
 - [Lifecycle commands and destructive-operation boundaries](#12-launcher-commands-and-safe-lifecycle-choices)
 - [External HDD procedure](#14-external-hdd-output-for-a-short-raspberry-pi-test)
-- [Complete Bash, PowerShell, and Python function maps](#24-python-architecture-manager-first-serial-reader-second)
+- [Complete Bash, PowerShell, and Python function maps](#24-python-architecture-manager-first-reader-second)
 - [Adding readers, sensors, containers, outputs, or protocols](#26-extension-recipes-change-configuration-first)
 - [Grafana query model](#28-grafana-panels-and-the-time-series-query-model)
 - [Design history, limitations, and acceptance](#part-iii--design-lineage-limitations-and-acceptance)
@@ -27,7 +27,8 @@ a short entry point and quick command reference.
 The project solves one specific acquisition problem:
 
 ```text
-One or more serial devices emit numeric lines (comma, tab, semicolon, or space separated).
+One or more serial devices emit numeric lines (comma, tab, semicolon, or space separated),
+and/or Thorlabs PM100/PM103/PM400 power meters are polled over USB.
 The project names those columns, saves local files, sends measurements to InfluxDB,
 and presents them in Grafana.
 ```
@@ -46,12 +47,12 @@ The project does not ask the Arduino, Raspberry Pi Pico, or other device to send
 
 ## A. Choose the platform path
 
-| Platform | InfluxDB/Grafana | Serial readers | Host Python needed? |
+| Platform | InfluxDB/Grafana | Readers (serial devices and power meters) | Host Python needed? |
 |---|---|---|---|
-| Linux | Docker | One Docker container per enabled serial port | No |
-| 64-bit Raspberry Pi OS | Docker | One Docker container per enabled serial port | No |
-| macOS | Docker Desktop | Host manager plus one child process per enabled port | Yes, unless packaged macOS binaries exist |
-| Windows 10/11 | Docker Desktop | Host manager plus one child process per enabled COM port | Yes, unless packaged `.exe` files exist |
+| Linux | Docker | One Docker container per enabled reader (serial port or power meter) | No |
+| 64-bit Raspberry Pi OS | Docker | One Docker container per enabled reader (serial port or power meter) | No |
+| macOS | Docker Desktop | Host manager plus one child process per enabled port or power meter | Yes, unless packaged macOS binaries exist |
+| Windows 10/11 | Docker Desktop | Host manager plus one child process per enabled COM port or power meter | Yes, unless packaged `.exe` files exist |
 
 Linux/Raspberry Pi can map `/dev/tty...` devices into containers. Docker
 Desktop on macOS/Windows runs Linux containers in a virtual machine, so this
@@ -313,7 +314,7 @@ There are only two normal configuration files:
 | File | Purpose | Edit it when… |
 |---|---|---|
 | `.env` | InfluxDB/Grafana credentials, default bucket, retention, image versions | Changing database policy or intentionally using custom credentials |
-| `config/readers.yaml` | Ports, baud rates, enabled readers, value separator (`delimiter`), local file formats, column names, units, optional numeric types, which columns are plotted (`plot`) or ignored (`skip`) | Adding/changing serial devices or their line layout |
+| `config/readers.yaml` | Ports, baud rates, enabled readers, value separator (`delimiter`), power-meter settings (`pm1xx`), local file formats, column names, units, optional numeric types, which columns are plotted (`plot`) or ignored (`skip`) | Adding/changing serial devices or their line layout |
 
 Everything else is code, generated state, a template, or documentation.
 
@@ -363,7 +364,7 @@ lab-dashboard/
 │
 └── app/                     DON'T TOUCH   code and files the system creates
     ├── compose.yaml              InfluxDB + Grafana services
-    ├── reader/                   serial_reader.py, reader_manager.py, pm1xx.py, Dockerfile, requirements
+    ├── reader/                   reader.py, reader_manager.py, pm1xx.py, Dockerfile, requirements
     │   └── bin/                  optional packaged macOS/Windows programs
     ├── grafana/
     │   ├── provisioning/         datasource + dashboard-folder registration
@@ -435,7 +436,7 @@ GRAFANA_PASSWORD=<random password>
 
 ### Why this is better than putting credentials in Python or YAML
 
-1. **Secrets are separated from source code.** `serial_reader.py` can be copied, reviewed, and version-controlled without exposing an API token.
+1. **Secrets are separated from source code.** `reader.py` can be copied, reviewed, and version-controlled without exposing an API token.
 2. **The same credentials are supplied consistently.** Docker Compose gives them to InfluxDB and Grafana; the reader receives the Influx credentials as environment variables.
 3. **It is easy to back up one small file.** Back up `.env` securely together with `config/readers.yaml` and `data/`.
 4. **It avoids accidental Git commits.** `.env` is listed in `.gitignore`.
@@ -602,7 +603,7 @@ The reader has project-specific Python code and packages. Its Dockerfile says:
 FROM python:3.12-slim
 COPY requirements.txt ./
 RUN python -m pip install --no-cache-dir --requirement requirements.txt
-COPY serial_reader.py reader_manager.py pm1xx.py ./
+COPY reader.py reader_manager.py pm1xx.py ./
 ```
 
 It starts from a small Python image, installs the packages in `app/reader/requirements.txt`, and copies the two Python programs. `dashboard.sh` builds it as:
@@ -845,13 +846,13 @@ meter is found again. pyvisa-py detaches the kernel `usbtmc` driver itself, and
 prints a warning when a power-meter reader is enabled but no Thorlabs USB device
 (vendor `1313`) is present. `configure` asks the meter (auto or serial), rate,
 wavelength, and bandwidth for power-meter readers. `selftest` uses a simulated
-PM103; `serial_reader.py --simulate-meter` runs the full reader against it.
+PM103; `reader.py --simulate-meter` runs the full reader against it.
 
 ---
 
 ## 8. What `reader_manager.py` does
 
-`reader_manager.py` is the control program. It does not parse live serial lines itself; it turns YAML entries into correctly configured `serial_reader.py` instances.
+`reader_manager.py` is the control program. It does not parse live serial lines itself; it turns YAML entries into correctly configured `reader.py` instances.
 
 Its major responsibilities are:
 
@@ -864,7 +865,7 @@ Its major responsibilities are:
 The simplified command it creates for `rtd` is:
 
 ```bash
-python serial_reader.py \
+python reader.py \
   --serial /dev/ttyACM0 \
   --baudrate 115200 \
   --config config/readers.yaml \
@@ -885,9 +886,12 @@ This keeps the port and baud rate out of the Python source. The launcher/configu
 
 ---
 
-## 9. What `serial_reader.py` does
+## 9. What `reader.py` does
 
-`serial_reader.py` handles one serial stream. Its live loop is conceptually:
+`reader.py` handles one reader: a serial stream, or a Thorlabs power meter when
+the reader has a `pm1xx:` block (see “Power-meter readers” above; that loop polls
+the meter at `sample_rate_hz` instead of reading lines). The serial loop is
+conceptually:
 
 ```text
 open serial port
@@ -1422,7 +1426,7 @@ Docker Desktop runs InfluxDB/Grafana. The PowerShell launcher runs the manager o
 
 ```text
 app/reader/bin/reader-manager.exe
-app/reader/bin/serial-reader.exe
+app/reader/bin/reader.exe
 ```
 
 Power-meter readers use pyvisa-py by default, as pm1xx_datalogger does; if the meter is not found, install the Thorlabs/NI-VISA driver and set `visa_backend: "@ivi"`.
@@ -1559,7 +1563,7 @@ Useful commands:
 
 ## 18. What the project intentionally does not do yet
 
-- It accepts flat numeric lines only (comma, tab, semicolon, space, or one chosen symbol between values). JSON, binary packets, TCP, MQTT, OPC UA, and other protocols are not abstracted prematurely.
+- It accepts flat numeric lines (comma, tab, semicolon, space, or one chosen symbol between values) and Thorlabs PM1xx power meters over USB only. JSON, binary packets, TCP, MQTT, OPC UA, and other protocols are not abstracted prematurely.
 - It does not replay InfluxDB failures from local CSV/ROOT automatically.
 - It uses the host receive time, not a device-provided timestamp.
 - It uses one shared configured InfluxDB bucket. More buckets can be created through InfluxDB if needed, but managed readers use `INFLUX_BUCKET` from `.env` by design.
@@ -1585,7 +1589,7 @@ Use this mapping:
 | InfluxDB username/password/token | `.env` before first initialization; preserve it with the database. `wipedatabase` keeps these values. |
 | Grafana panel styling/query | Grafana browser UI, then **Save dashboard** |
 | Value separator, hidden or ignored columns | `delimiter`, `plot: false`, `skip: true` in `config/readers.yaml` |
-| Reader parser behavior | `app/reader/serial_reader.py` only when the flat line protocol itself changes |
+| Reader parser behavior | `app/reader/reader.py` only when the flat line protocol itself changes |
 | Multiple physical devices | Add/configure another reader entry in `config/readers.yaml` |
 
 That separation is the central design choice: YAML describes the acquisition layout, `.env` describes protected service configuration, launchers manage lifecycle, and Python stays general.
@@ -1791,7 +1795,7 @@ services:
       - ../config/readers.yaml:/app/readers.yaml:ro
     command:
       - python
-      - /app/serial_reader.py
+      - /app/reader.py
       - --serial
       - /dev/ttyACM0
       - --reader
@@ -1899,16 +1903,17 @@ Changing one does not conflict with the other. Files are created below `data/csv
 
 ---
 
-## 24. Python architecture: manager first, serial reader second
+## 24. Python architecture: manager first, reader second
 
 The Python code is split by responsibility rather than by sensor type:
 
 ```text
 reader_manager.py     reads/validates readers.yaml and supervises readers
-serial_reader.py      owns one port, parses one line, writes outputs
+reader.py             owns one serial port or power meter, reads values, writes outputs
+pm1xx.py              talks to Thorlabs power meters (used by reader.py)
 ```
 
-This is why adding a new sensor does not require a new Python file. The manager starts one copy of `serial_reader.py` for each enabled top-level reader and passes arguments such as `--serial /dev/ttyACM0 --reader rtd`.
+This is why adding a new sensor does not require a new Python file. The manager starts one copy of `reader.py` for each enabled top-level reader and passes arguments such as `--serial /dev/ttyACM0 --reader rtd`.
 
 ### `reader_manager.py`
 
@@ -1926,7 +1931,7 @@ It uses Python argument lists rather than a shell command string:
 ```python
 command = [
     sys.executable,
-    serial_reader_path,
+    reader_path,
     "--serial", spec.port,
     "--reader", spec.name,
 ]
@@ -1950,7 +1955,7 @@ On Linux the same validated configuration is converted into `generated.linux.yam
 | `load_specs` | Merges `defaults` with each reader override and returns normalized enabled `ReaderSpec` records. |
 | `available_windows_serial_ports` | Uses pyserial enumeration for `COM` ports; Windows COM names are not filesystem paths. |
 | `validate_specs` | Checks uniqueness across readers (ports and basenames) and optionally verifies real port availability. |
-| `reader_arguments` | Builds the controlled argument list sent to one `serial_reader.py` process. This is where YAML becomes `--serial`, `--baudrate`, `--outputs`, rotations, and other CLI values. |
+| `reader_arguments` | Builds the controlled argument list sent to one `reader.py` process. This is where YAML becomes `--serial`, `--baudrate`, `--outputs`, rotations, and other CLI values. |
 | `reader_program` | Chooses packaged reader executable when available or the current Python interpreter/source file otherwise. |
 | `configure` | Interactive editor for enabling readers and selecting port, baud, outputs, and rotation; it writes the one `readers.yaml`. |
 | `compose_overlay` | Serializes one Linux Compose service per enabled reader, including device mapping, mounts, labels, environment, dependencies, and command arguments. |
@@ -1960,9 +1965,9 @@ On Linux the same validated configuration is converted into `generated.linux.yam
 | `build_parser` | Defines manager CLI modes (`--validate`, `--configure`, `--print-compose`, `--self-test`, `--run`, etc.). |
 | `main` | Selects exactly one requested mode, loads config/root paths, and returns a meaningful process exit code. |
 
-### `serial_reader.py`
+### `reader.py`
 
-The serial reader has one task: convert one valid physical line into timestamped samples and deliver them to independent output sinks.
+The reader has one task: turn one valid serial line, or one round of power-meter readings, into timestamped samples and deliver them to independent output sinks. For serial readers:
 
 ```text
 serial bytes
@@ -2009,7 +2014,7 @@ Influx writes happen through a bounded background queue. This prevents a tempora
 
 This version does not replay old database writes from CSV/ROOT automatically. The local files are the durable acquisition record; import/replay can be added later once a real recovery workflow is needed.
 
-#### Complete `serial_reader.py` function/class map
+#### Complete `reader.py` function/class map
 
 | Code element | Purpose and reason it exists |
 |---|---|
@@ -2037,7 +2042,7 @@ This version does not replay old database writes from CSV/ROOT automatically. Th
 | `run_power_meter_reader` | Connects to the meter, opens the outputs with its metadata, polls the fields at `sample_rate_hz`, and reconnects after USB errors. |
 | `pm1xx.py` | Meter discovery and selection (`auto`, serial, VISA resource), wavelength/bandwidth setup with read-back, `MEAS:POW?`/`MEAS:TEMP?`, and `SimulatedResourceManager` for tests. |
 | `self_test` | Parses the configured sample (or, for a power meter, reads a simulated PM103) and creates temporary selected-format files without serial/Influx access. |
-| `build_parser` | Declares every serial-reader command-line argument and default. |
+| `build_parser` | Declares every reader command-line argument and default (including `--simulate-meter`). |
 | `main` | Installs signal handlers, chooses self-test/live mode, reports fatal errors, and returns exit status. |
 
 ---
@@ -2077,7 +2082,7 @@ $Process.Id | Set-Content $PidFile
 
 Later `stop` reads that PID and asks Windows to stop the manager. The manager then stops its child readers. On macOS, Bash uses the same architecture through `nohup ... &`, `$!` (the background PID), and a PID file.
 
-On Windows a packaged `app/reader/bin/serial-reader.exe` may be used when supplied; otherwise the launcher creates `app/runtime/venv` and installs Python requirements. The EXE is platform-specific, so build it on Windows. macOS packaging likewise must happen on macOS.
+On Windows a packaged `app/reader/bin/reader.exe` may be used when supplied; otherwise the launcher creates `app/runtime/venv` and installs Python requirements. The EXE is platform-specific, so build it on Windows. macOS packaging likewise must happen on macOS.
 
 ### Complete `dashboard.ps1` function map
 
@@ -2233,7 +2238,7 @@ Do not put a manually written reader service in `app/compose.yaml`; generated re
 
 ### D. Add a new output format or protocol
 
-CSV, ROOT, and Influx are implemented as output sinks in `serial_reader.py`. A real new format such as Parquet should follow the same shape: create a sink that opens, writes accepted rows, flushes, and closes; then extend validation and the allowed `outputs` list. A non-flat protocol (binary, JSON, TCP) is a larger change: keep the manager/configuration contract, but replace or extend the “read bytes -> parse numeric line” section. Do not introduce generic `drivers/` or `parsers/` folders until a second protocol actually exists.
+CSV, ROOT, and Influx are implemented as output sinks in `reader.py`. A real new format such as Parquet should follow the same shape: create a sink that opens, writes accepted rows, flushes, and closes; then extend validation and the allowed `outputs` list. A non-flat protocol (binary, JSON, TCP) is a larger change: keep the manager/configuration contract, but replace or extend the “read bytes -> parse numeric line” section. Do not introduce generic `drivers/` or `parsers/` folders until a second protocol actually exists.
 
 ---
 
@@ -2515,7 +2520,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY requirements.txt ./
 RUN python -m pip install --no-cache-dir --requirement requirements.txt
-COPY serial_reader.py reader_manager.py pm1xx.py ./
+COPY reader.py reader_manager.py pm1xx.py ./
 ```
 
 `FROM` chooses a compact Linux Python base. `ENV` disables `.pyc` files and makes log output immediately visible to Docker. `WORKDIR` makes `/app` the default directory. `COPY` copies files into the image; `RUN` happens during image build, not every reading. The final `CMD` only provides a harmless default; Compose/manager supplies the actual reader command.
@@ -2540,7 +2545,9 @@ COPY serial_reader.py reader_manager.py pm1xx.py ./
 
 `reader_manager.py` parses YAML into `ReaderSpec` records, validates them, produces the Linux reader Compose overlay, supports the interactive configurator, runs self tests, and supervises host child reader processes.
 
-`serial_reader.py` is sensor-agnostic. It accepts command-line arguments from the manager, selects one reader configuration, opens its port, splits each flat numeric line with the reader's `delimiter`, keeps the saved columns, and sends each accepted row to enabled CSV/ROOT sinks and its `plot: true` values to InfluxDB. Sensor-specific names/order live only in YAML.
+`reader.py` is sensor-agnostic. It accepts command-line arguments from the manager, selects one reader configuration, opens its serial port (splitting each flat numeric line with the reader's `delimiter` and keeping the saved columns) or its power meter (through `pm1xx.py`), and sends each sample to the enabled CSV/ROOT sinks and its `plot: true` values to InfluxDB. Power-meter readers also write `<file>_metadata.csv`. Sensor-specific names/order live only in YAML.
+
+`pm1xx.py` finds and selects Thorlabs meters, applies wavelength and bandwidth, reads power and temperature, and provides the simulated meter used by `selftest`.
 
 ### Grafana provisioning YAML and dashboard JSON
 
@@ -2556,7 +2563,7 @@ join them. Keep credentials in `.env`, never dashboard JSON.
 | Script | Use |
 |---|---|
 | `dashboard.ps1` | Windows equivalent of dashboard commands. Uses Docker Desktop for Influx/Grafana and host reader manager for COM ports. |
-| `app/tools/package_reader_mac.sh` | On macOS, builds PyInstaller `serial-reader-macos` and `reader-manager-macos` into `app/reader/bin/`. |
+| `app/tools/package_reader_mac.sh` | On macOS, builds PyInstaller `reader-macos` and `reader-manager-macos` into `app/reader/bin/`. |
 | `app/tools/package_reader_windows.ps1` | On Windows, builds `.exe` reader/manager binaries into `app/reader/bin/`. |
 | `app/tools/use_external_data.sh` | Safely redirects project `data/` to a mounted external drive using a symbolic link, only after readers stop. |
 | `app/tools/remove_external_data.sh` | Safely removes that link and restores the saved local data directory; it does not delete external-drive files. |

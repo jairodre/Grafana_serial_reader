@@ -62,6 +62,19 @@ generated files in `app/runtime/`; `.gitignore` added; scaffold helpers removed)
 - Not run here: real `docker compose` (path resolution checked against the
   Docker documentation), `dashboard.ps1`, and the packaging scripts.
 
+## 2026-12-03 update: reader program renamed, README example with a power meter
+
+- `app/reader/serial_reader.py` is now `app/reader/reader.py` (it reads serial
+  devices and power meters); packaged programs are `reader-macos` and
+  `reader.exe`. Docker service names (`serial-reader-<name>`) and container
+  names (`lab-reader-<name>`) are unchanged, so updating a running installation
+  does not clash with existing containers.
+- The README's complete example (= `examples/complete-example.yaml`) now
+  includes a power-meter reader, explained as part [8]; the separate README
+  power-meter section was folded into it. The example validates and produces
+  three dashboards (Current monitoring, Laser, Scale).
+- All tests, shell tests, and example selftests were re-run after the rename.
+
 ## 2026-12-03 update: Thorlabs power meters (`pm1xx` readers)
 
 - New `app/reader/pm1xx.py` following pm1xx_datalogger's SCPI usage; readers
@@ -162,7 +175,7 @@ Twelve reader tests ran in a temporary Python environment with all packages from
 ```bash
 env PYTHONPYCACHEPREFIX=/tmp/lab-dashboard-pycache \
   python3 -m py_compile \
-  app/reader/serial_reader.py app/reader/reader_manager.py \
+  app/reader/reader.py app/reader/reader_manager.py \
   app/tests/test_reader.py app/tests/test_reader_manager.py
 
 bash -n dashboard.sh app/tools/package_reader_mac.sh \

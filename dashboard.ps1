@@ -25,7 +25,7 @@ $ManagerStopFile = Join-Path $RuntimeDir "manager.stop"
 $ManagerLog = Join-Path $RuntimeDir "logs\reader-manager.log"
 $ManagerErrorLog = Join-Path $RuntimeDir "logs\reader-manager.error.log"
 $ManagerExe = Join-Path $ReaderDir "bin\reader-manager.exe"
-$ReaderExe = Join-Path $ReaderDir "bin\serial-reader.exe"
+$ReaderExe = Join-Path $ReaderDir "bin\reader.exe"
 $VenvDir = Join-Path $RuntimeDir "venv"
 Set-Location $ProjectDir
 New-Item -ItemType Directory -Force (Join-Path $RuntimeDir "logs") | Out-Null
@@ -118,7 +118,7 @@ function Invoke-Compose([Parameter(ValueFromRemainingArguments=$true)][string[]]
 function Install-HostReader {
     if ((Test-Path $ManagerExe) -and (Test-Path $ReaderExe)) { return }
     if (!(Get-Command python -ErrorAction SilentlyContinue)) {
-        throw "Python 3.10+ is required unless reader-manager.exe and serial-reader.exe are in app\reader\bin."
+        throw "Python 3.10+ is required unless reader-manager.exe and reader.exe are in app\reader\bin."
     }
     if (!(Test-Path $VenvDir)) { python -m venv $VenvDir }
     $Python = Join-Path $VenvDir "Scripts\python.exe"

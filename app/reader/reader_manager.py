@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Configure, validate, and run multiple serial_reader.py instances."""
+"""Configure, validate, and run multiple reader.py instances."""
 
 from __future__ import annotations
 
@@ -393,7 +393,7 @@ def reader_arguments(
 
 
 def reader_program(project_root: Path) -> list[str]:
-    executable_name = "serial-reader.exe" if platform.system() == "Windows" else "serial-reader-macos"
+    executable_name = "reader.exe" if platform.system() == "Windows" else "reader-macos"
     packaged = project_root / "app" / "reader" / "bin" / executable_name
     if packaged.is_file():
         return [str(packaged)]
@@ -401,7 +401,7 @@ def reader_program(project_root: Path) -> list[str]:
         raise FileNotFoundError(
             f"Packaged manager requires its companion executable: {packaged}"
         )
-    return [sys.executable, "-u", str(project_root / "app" / "reader" / "serial_reader.py")]
+    return [sys.executable, "-u", str(project_root / "app" / "reader" / "reader.py")]
 
 
 def delimiter_joiner(delimiter: str) -> str:
@@ -637,7 +637,7 @@ def compose_overlay(specs: list[ReaderSpec]) -> str:
                 *(["/dev/bus/usb:/dev/bus/usb"] if spec.kind == "pm1xx" else []),
             ],
             "command": [
-                "python", "/app/serial_reader.py",
+                "python", "/app/reader.py",
                 "--serial", spec.port,
                 "--baudrate", str(spec.baudrate),
                 "--file", spec.output_basename,
