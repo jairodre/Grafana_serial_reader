@@ -365,6 +365,66 @@ class ReaderManagerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "No reader is enabled.*configure"):
             manager.load_specs(ROOT / "examples" / "readers.starter.yaml", ROOT)
 
+    def test_power_meter_reader_spec_compose_and_dashboard(self) -> None:
+        config = {
+            "readers": {
+                "current": reader("/dev/ttyACM0"),
+                "laser": {"enabled": True, "dashboard": "Laser",
+                          "pm1xx": {"sample_rate_hz": 10, "wavelength_nm": 1470, "bandwidth": "high"}},
+            }
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "readers.yaml"
+            path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+            specs = {spec.name: spec for spec in manager.load_specs(path, ROOT)}
+            self.assertEqual((specs["laser"].kind, specs["laser"].port), ("pm1xx", "auto"))
+            self.assertEqual(specs["current"].kind, "serial")
+            with patch.object(manager.Path, "exists", return_value=False):
+                with self.assertRaisesRegex(ValueError, "Serial port\\(s\\) not found: /dev/ttyACM0$"):
+                    manager.validate_specs(list(specs.values()), check_ports=True)
+            overlay = yaml.safe_load(manager.compose_overlay(list(specs.values())))["services"]
+            laser = overlay["serial-reader-laser"]
+            self.assertNotIn("devices", laser)
+            self.assertEqual(laser["device_cgroup_rules"], ["c 189:* rmw"])
+            self.assertIn("/dev/bus/usb:/dev/bus/usb", laser["volumes"])
+            self.assertEqual(overlay["serial-reader-current"]["devices"], ["/dev/ttyACM0:/dev/ttyACM0"])
+            boards = manager.build_dashboards(path)
+            rows = [p["title"] for p in boards["laser"]["panels"] if p["type"] == "row"]
+            self.assertEqual(rows, ["laser (power meter auto)"])
+            graphs = [p["title"] for p in boards["laser"]["panels"] if p["type"] == "timeseries"]
+            self.assertEqual(graphs, ["Optical power"])
+
+    def test_power_meter_validation(self) -> None:
+        def check(readers: dict, message: str) -> None:
+            with tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / "readers.yaml"
+                path.write_text(yaml.safe_dump({"readers": readers}), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, message):
+                    manager.load_specs(path, ROOT)
+
+        check({"m": {"enabled": True, "pm1xx": {"bandwidth": "mid"}}}, "bandwidth must be high or low")
+        check({"m": {"enabled": True, "pm1xx": {},
+                     "sensors": {"S": {"enabled": True, "fields": [{"name": "voltage"}]}}}},
+              "must be named power or temperature")
+        check({"a": {"enabled": True, "pm1xx": {}},
+               "b": {"enabled": True, "pm1xx": {}, "output_basename": "b"}},
+              "set port: to each meter's serial number")
+
+    def test_configure_power_meter_questions(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "config" / "readers.yaml"
+            path.parent.mkdir()
+            path.write_text(yaml.safe_dump({"readers": {"laser": {"enabled": False, "pm1xx": {}}}}))
+            answers = ["y", "P0044739", "20", "1550", "low", "", "", "", ""]
+            with patch("builtins.input", side_effect=answers), redirect_stdout(io.StringIO()):
+                manager.configure(path, [])
+            saved = yaml.safe_load(path.read_text())["readers"]["laser"]
+        self.assertEqual(saved["port"], "P0044739")
+        self.assertEqual(saved["pm1xx"], {"sample_rate_hz": 20, "wavelength_nm": 1550, "bandwidth": "low"})
+
     def test_sensor_title_must_be_text(self) -> None:
         layout = {**reader("COM9"), "sensors": {"S": {"enabled": True, "title": "", "fields": [{"name": "a"}]}}}
         with self.assertRaisesRegex(ValueError, "title must be non-empty text"):

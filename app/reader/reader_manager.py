@@ -36,10 +36,35 @@ class ReaderSpec:
     csv_rotate_hours: float
     root_rotate_hours: float
     device_reset_seconds: float
+    kind: str = "serial"  # "serial" or "pm1xx" (Thorlabs power meter over USB)
 
     @property
     def slug(self) -> str:
         return re.sub(r"[^a-z0-9]+", "-", self.name.lower()).strip("-") or "reader"
+
+
+def load_pm1xx() -> Any:
+    """Import the power-meter module that sits next to this file."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import pm1xx
+
+    return pm1xx
+
+
+def is_power_meter(reader: dict[str, Any]) -> bool:
+    """A reader with a `pm1xx:` block polls a Thorlabs power meter over USB."""
+    return "pm1xx" in reader
+
+
+def reader_config(defaults: dict[str, Any], raw: dict[str, Any]) -> dict[str, Any]:
+    """Defaults merged with one reader; power meters get port auto and a power field."""
+    merged = {**defaults, **raw}
+    if is_power_meter(merged):
+        merged.setdefault("port", "auto")
+        merged.setdefault("sensors", load_pm1xx().default_sensors())
+    return merged
 
 
 def stop_requested(signum: int, frame: Any) -> None:
@@ -187,6 +212,21 @@ def validate_sensor_config(data: dict[str, Any], reader_name: str) -> None:
     except ValueError as error:
         raise ValueError(f"Reader '{reader_name}' {error}") from None
 
+    if is_power_meter(data):
+        pm1xx = load_pm1xx()
+        pm1xx.parse_settings(data.get("pm1xx"), reader_name)
+        for field_name, dtype in saved:
+            if field_name not in pm1xx.QUANTITIES:
+                raise ValueError(
+                    f"Reader '{reader_name}' power-meter field '{field_name}' must be named "
+                    + " or ".join(sorted(pm1xx.QUANTITIES))
+                )
+            if dtype != "float":
+                raise ValueError(
+                    f"Reader '{reader_name}' power-meter field '{field_name}' must not set type: int"
+                )
+        return
+
     sample = data.get("sample_line")
     if sample is not None:
         if not isinstance(sample, str):
@@ -233,7 +273,7 @@ def load_specs(
     for name, raw in data["readers"].items():
         if not isinstance(raw, dict) or not raw.get("enabled", False):
             continue
-        merged = {**defaults, **raw}
+        merged = reader_config(defaults, raw)
         validate_sensor_config(merged, str(name))
         board = reader_dashboard(merged, str(name))
         if dashboard_names.setdefault(dashboard_uid(board), board) != board:
@@ -261,6 +301,7 @@ def load_specs(
                 merged.get("root_rotate_hours", legacy_rotate_hours)
             ),
             device_reset_seconds=float(merged.get("device_reset_seconds", 2)),
+            kind="pm1xx" if is_power_meter(merged) else "serial",
         )
         if not spec.port:
             raise ValueError(f"Reader '{name}' has no port")
@@ -271,6 +312,11 @@ def load_specs(
         if spec.slug in slugs:
             raise ValueError(f"Reader names produce duplicate service name '{spec.slug}'")
         if spec.port in ports:
+            if spec.kind == "pm1xx":
+                raise ValueError(
+                    f"Power meter '{spec.port}' is used by more than one reader; "
+                    "set port: to each meter's serial number"
+                )
             raise ValueError(f"Serial port '{spec.port}' is assigned to more than one reader")
         if spec.output_basename in basenames:
             raise ValueError(
@@ -299,11 +345,12 @@ def available_windows_serial_ports() -> set[str]:
 
 def validate_specs(specs: list[ReaderSpec], check_ports: bool) -> None:
     if check_ports:
+        serial_specs = [spec for spec in specs if spec.kind == "serial"]
         if platform.system() == "Windows":
             available = available_windows_serial_ports()
-            missing = [spec.port for spec in specs if spec.port.upper() not in available]
+            missing = [spec.port for spec in serial_specs if spec.port.upper() not in available]
         else:
-            missing = [spec.port for spec in specs if not Path(spec.port).exists()]
+            missing = [spec.port for spec in serial_specs if not Path(spec.port).exists()]
         if missing:
             raise ValueError("Serial port(s) not found: " + ", ".join(missing))
     for spec in specs:
@@ -419,6 +466,71 @@ def ask_device_line(raw: dict[str, Any], effective: dict[str, Any], delimiter: s
         return
 
 
+def configure_serial(
+    raw: dict[str, Any], effective: dict[str, Any], defaults: dict[str, Any], available_ports: list[str]
+) -> None:
+    """Questions for a serial reader: port, baud rate, separator, a pasted device line."""
+    if available_ports:
+        print("  Available ports:")
+        for index, port in enumerate(available_ports, start=1):
+            print(f"    {index}) {port}")
+    current_port = str(effective.get("port", ""))
+    answer = input(f"  Port [{current_port}]: ").strip()
+    if answer.isdigit() and 1 <= int(answer) <= len(available_ports):
+        raw["port"] = available_ports[int(answer) - 1]
+    elif answer:
+        raw["port"] = answer
+    answer = input(f"  Baudrate [{effective.get('baudrate', 115200)}]: ").strip()
+    if answer:
+        raw["baudrate"] = int(answer)
+
+    old_delimiter = resolve_delimiter(effective.get("delimiter", ","))
+    answer = input(
+        f"  Separator between values: comma, tab, semicolon, space, auto "
+        f"[{effective.get('delimiter', 'comma')}]: "
+    ).strip()
+    if answer:
+        new_delimiter = resolve_delimiter(answer)
+        raw["delimiter"] = answer.lower()
+    else:
+        new_delimiter = old_delimiter
+    sample = effective.get("sample_line")
+    if new_delimiter != old_delimiter and isinstance(sample, str):
+        # Keep the example line valid: rewrite it with the new separator.
+        raw["sample_line"] = delimiter_joiner(new_delimiter).join(split_fields(sample, old_delimiter))
+    ask_device_line(raw, {**defaults, **raw}, new_delimiter)
+
+
+def _number(text: str) -> float | int:
+    value = float(text)
+    return int(value) if value.is_integer() else value
+
+
+def configure_power_meter(raw: dict[str, Any], effective: dict[str, Any]) -> None:
+    """Questions for a Thorlabs power-meter reader: meter, rate, wavelength, bandwidth."""
+    pm1xx = load_pm1xx()
+    block = dict(raw.get("pm1xx") or {})
+    current = pm1xx.parse_settings(block)
+    answer = input(
+        f"  Power meter: auto (the only one connected) or its serial number "
+        f"[{effective.get('port', 'auto')}]: "
+    ).strip()
+    if answer:
+        raw["port"] = answer
+    answer = input(f"  Sample rate in Hz [{current.sample_rate_hz:g}]: ").strip()
+    if answer:
+        block["sample_rate_hz"] = _number(answer)
+    shown = f"{current.wavelength_nm:g}" if current.wavelength_nm is not None else "unchanged"
+    answer = input(f"  Wavelength in nm [{shown}]: ").strip()
+    if answer:
+        block["wavelength_nm"] = _number(answer)
+    answer = input(f"  Bandwidth high or low [{current.bandwidth or 'unchanged'}]: ").strip().lower()
+    if answer:
+        block["bandwidth"] = answer
+    pm1xx.parse_settings(block)
+    raw["pm1xx"] = block
+
+
 NO_READER_WARNING = """
 WARNING: no reader is enabled, so nothing will be acquired.
 {path} was saved with every reader set to enabled: false.
@@ -442,42 +554,17 @@ def configure(path: Path, available_ports: list[str]) -> None:
     for name, raw in readers.items():
         if not isinstance(raw, dict):
             continue
-        effective = {**defaults, **raw}
+        effective = reader_config(defaults, raw)
         default_enabled = bool(raw.get("enabled", False))
         answer = input(f"Enable reader '{name}'? [{'Y/n' if default_enabled else 'y/N'}]: ").strip().lower()
         enabled = default_enabled if not answer else answer in {"y", "yes"}
         raw["enabled"] = enabled
         if not enabled:
             continue
-        if available_ports:
-            print("  Available ports:")
-            for index, port in enumerate(available_ports, start=1):
-                print(f"    {index}) {port}")
-        current_port = str(effective.get("port", ""))
-        answer = input(f"  Port [{current_port}]: ").strip()
-        if answer.isdigit() and 1 <= int(answer) <= len(available_ports):
-            raw["port"] = available_ports[int(answer) - 1]
-        elif answer:
-            raw["port"] = answer
-        answer = input(f"  Baudrate [{effective.get('baudrate', 115200)}]: ").strip()
-        if answer:
-            raw["baudrate"] = int(answer)
-
-        old_delimiter = resolve_delimiter(effective.get("delimiter", ","))
-        answer = input(
-            f"  Separator between values: comma, tab, semicolon, space, auto "
-            f"[{effective.get('delimiter', 'comma')}]: "
-        ).strip()
-        if answer:
-            new_delimiter = resolve_delimiter(answer)
-            raw["delimiter"] = answer.lower()
+        if is_power_meter(effective):
+            configure_power_meter(raw, effective)
         else:
-            new_delimiter = old_delimiter
-        sample = effective.get("sample_line")
-        if new_delimiter != old_delimiter and isinstance(sample, str):
-            # Keep the example line valid: rewrite it with the new separator.
-            raw["sample_line"] = delimiter_joiner(new_delimiter).join(split_fields(sample, old_delimiter))
-        ask_device_line(raw, {**defaults, **raw}, new_delimiter)
+            configure_serial(raw, effective, defaults, available_ports)
 
         current_outputs = ",".join(
             normalize_outputs(effective.get("outputs", ["csv", "root"]))
@@ -536,11 +623,18 @@ def compose_overlay(specs: list[ReaderSpec]) -> str:
                 "INFLUX_TOKEN": "${INFLUX_TOKEN}",
                 "INFLUX_BUCKET": "${INFLUX_BUCKET}",
             },
-            "devices": [f"{spec.port}:{spec.port}"],
+            **(
+                # Power meter: the USB bus, so the meter is found again after a replug
+                # (189 = USB device nodes).
+                {"device_cgroup_rules": ["c 189:* rmw"]}
+                if spec.kind == "pm1xx"
+                else {"devices": [f"{spec.port}:{spec.port}"]}
+            ),
             "volumes": [
                 # Relative to app/, the folder of the base compose.yaml.
                 "../data:/app/data",
                 "../config/readers.yaml:/app/readers.yaml:ro",
+                *(["/dev/bus/usb:/dev/bus/usb"] if spec.kind == "pm1xx" else []),
             ],
             "command": [
                 "python", "/app/serial_reader.py",
@@ -629,7 +723,7 @@ def dashboard_groups(path: Path) -> list[dict[str, Any]]:
     for reader_name, raw in data["readers"].items():
         if not isinstance(raw, dict) or not raw.get("enabled", False):
             continue
-        merged = {**defaults, **raw}
+        merged = reader_config(defaults, raw)
         groups: dict[str, dict[str, Any]] = {}
         for sensor_name, sensor in merged.get("sensors", {}).items():
             if not isinstance(sensor, dict) or not sensor.get("enabled", False):
@@ -654,6 +748,7 @@ def dashboard_groups(path: Path) -> list[dict[str, Any]]:
                 "setup": str(merged.get("setup", reader_name)),
                 "measurement": str(merged.get("measurement", "arduino_data")),
                 "port": str(merged.get("port", "")),
+                "kind": "pm1xx" if is_power_meter(merged) else "serial",
                 "groups": list(groups.values()),
             }
         )
@@ -700,7 +795,11 @@ def build_dashboard(title: str, readers: list[dict[str, Any]]) -> dict[str, Any]
             {
                 "type": "row",
                 "id": new_id(),
-                "title": f"{reader['name']} ({reader['port']})",
+                "title": (
+                    f"{reader['name']} (power meter {reader['port']})"
+                    if reader.get("kind") == "pm1xx"
+                    else f"{reader['name']} ({reader['port']})"
+                ),
                 "collapsed": False,
                 "gridPos": {"h": 1, "w": 24, "x": 0, "y": y},
                 "panels": [],
@@ -926,6 +1025,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", action="append", default=[], dest="ports")
     parser.add_argument("--print-compose", action="store_true")
     parser.add_argument("--print-ports", action="store_true")
+    parser.add_argument("--print-meters", action="store_true", help="Ports of power-meter readers")
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--run", action="store_true")
     parser.add_argument(
@@ -952,10 +1052,11 @@ def main() -> int:
         validate_specs(specs, args.check_ports)
         if args.validate:
             for spec in specs:
-                print(
-                    f"OK {spec.name}: {spec.port} @ {spec.baudrate}, "
-                    f"outputs={','.join(spec.outputs)}"
+                where = (
+                    f"power meter {spec.port}" if spec.kind == "pm1xx"
+                    else f"{spec.port} @ {spec.baudrate}"
                 )
+                print(f"OK {spec.name}: {where}, outputs={','.join(spec.outputs)}")
             return 0
         if args.write_dashboards:
             result = write_dashboards(config_path, args.write_dashboards.resolve())
@@ -970,7 +1071,13 @@ def main() -> int:
             return 0
         if args.print_ports:
             for spec in specs:
-                print(spec.port)
+                if spec.kind == "serial":
+                    print(spec.port)
+            return 0
+        if args.print_meters:
+            for spec in specs:
+                if spec.kind == "pm1xx":
+                    print(spec.port)
             return 0
         if args.self_test:
             return run_self_tests(specs, project_root, config_path)

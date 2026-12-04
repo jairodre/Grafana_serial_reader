@@ -256,5 +256,142 @@ class PlotSkipTests(unittest.TestCase):
             reader.load_layout(self.config, "mixed")
 
 
+METER_YAML = """
+readers:
+  laser:
+    enabled: true
+    port: auto
+    setup: laser_setup
+    pm1xx: {sample_rate_hz: 50, wavelength_nm: 1470, bandwidth: high}
+    sensors:
+      PM103:
+        enabled: true
+        fields:
+          - {name: power, unit: W}
+          - {name: temperature, unit: C, plot: false}
+"""
+
+
+class FakeInflux:
+    def __init__(self, **_: object) -> None:
+        self.rows: list[tuple] = []
+
+    def write(self, timestamp: datetime, values: object) -> None:
+        self.rows.append((timestamp, tuple(values)))
+
+    def close(self) -> None:
+        pass
+
+
+class PowerMeterReaderTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.temp.name)
+        self.config = self.dir / "readers.yaml"
+        self.config.write_text(METER_YAML, encoding="utf-8")
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def args(self, *extra: str) -> object:
+        return reader.build_parser().parse_args(
+            ["--config", str(self.config), "--reader", "laser", "--serial", "auto", "--setup", "laser_setup",
+             "--file", "laser", "--data-dir", str(self.dir / "data"), "--outputs", "csv,root",
+             "--stop-file", str(self.dir / "stop"), "--reconnect-seconds", "0.05", *extra]
+        )
+
+    def test_default_sensor_is_power_in_watts(self) -> None:
+        self.config.write_text("readers:\n  laser:\n    enabled: true\n    pm1xx: {}\n", encoding="utf-8")
+        channels, _ = reader.load_layout(self.config, "laser")
+        self.assertEqual([(c.display_name, c.unit) for c in channels], [("PM.power", "W")])
+
+    def test_only_power_and_temperature_fields(self) -> None:
+        self.config.write_text(METER_YAML.replace("name: temperature", "name: voltage"), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "must be named power or temperature"):
+            reader.load_layout(self.config, "laser")
+
+    def test_self_test_writes_metadata_file(self) -> None:
+        args = reader.build_parser().parse_args(
+            ["--self-test", "--config", str(self.config), "--reader", "laser",
+             "--data-dir", str(self.dir), "--outputs", "csv,root"]
+        )
+        self.assertEqual(reader.self_test(args), 0)
+        metadata = next((self.dir / "self-test" / "csv").glob("*_metadata.csv"))
+        text = metadata.read_text(encoding="utf-8")
+        self.assertIn("meter_model,PM103", text)
+        self.assertIn("wavelength_nm_set,1470", text)
+
+    def test_run_writes_data_metadata_and_reconnect_line(self) -> None:
+        import threading
+        from unittest.mock import patch
+
+        pm1xx = reader.load_pm1xx()
+        calls = {"n": 0}
+
+        class FlakyManager(pm1xx.SimulatedResourceManager):
+            """A meter that drops out once after 5 power readings."""
+            def open_resource(self, resource: str, **kw: object):
+                inst = super().open_resource(resource, **kw)
+                original = inst.query
+                def query(command: str) -> str:
+                    if command == "MEAS:POW?":
+                        calls["n"] += 1
+                        if calls["n"] == 6:
+                            raise OSError("USB device disconnected")
+                    return original(command)
+                inst.query = query
+                return inst
+
+        args = self.args()
+        meter = pm1xx.Pm1xxMeter("auto", pm1xx.parse_settings({"sample_rate_hz": 50}), lambda b: FlakyManager())
+        influx = FakeInflux()
+        stopper = threading.Timer(0.6, lambda: (self.dir / "stop").touch())
+        with patch.dict("os.environ", {"INFLUX_TOKEN": "t", "INFLUX_ORG": "o", "INFLUX_BUCKET": "b"}), \
+                patch.object(reader, "InfluxSink", lambda **kw: influx), \
+                patch.object(reader, "power_meter", lambda a, c: meter):
+            stopper.start()
+            self.assertEqual(reader.run_reader(args), 0)
+        data_file = next(p for p in (self.dir / "data" / "csv").glob("*.csv") if not p.name.endswith("_metadata.csv"))
+        rows = data_file.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(rows[0].split(",")[2:], ["PM103.power", "PM103.temperature"])
+        self.assertGreater(len(rows) - 1, 10)
+        metadata = data_file.with_name(data_file.stem + "_metadata.csv").read_text(encoding="utf-8")
+        self.assertIn(f"data_file,{data_file.name}", metadata)
+        self.assertIn("meter_connected_utc,", metadata)
+        self.assertEqual(metadata.count("reconnected_utc,"), 1)
+        self.assertEqual(len(influx.rows), len(rows) - 1)
+        root_file = next((self.dir / "data" / "root").glob("*.root"))
+        with uproot.open(root_file) as handle:
+            self.assertIn("instrument", str(handle["metadata"]))
+
+    def test_root_only_puts_metadata_beside_root_file(self) -> None:
+        channels, _ = reader.load_layout(self.config, "laser")
+        files = reader.Outputs(
+            data_dir=self.dir, basename="x", channels=channels, outputs={"root"}, root_batch_size=1,
+            csv_rotate_hours=0, root_rotate_hours=0, influx_sink=None, metadata={"meter_serial": "P1"},
+        )
+        files.write(datetime.now(timezone.utc), [0.5, 21.0])
+        files.note("reconnected_utc", "later")
+        files.close()
+        self.assertEqual(files.metadata_path.parent, self.dir / "root")
+        self.assertTrue(files.metadata_path.read_text(encoding="utf-8").rstrip().endswith("reconnected_utc,later"))
+
+    def test_influx_skips_values_that_are_not_numbers(self) -> None:
+        from unittest.mock import Mock
+
+        from influxdb_client import Point
+
+        channels, _ = reader.load_layout(self.config, "laser")
+        sink = reader.InfluxSink.__new__(reader.InfluxSink)
+        sink._Point, sink._write_api, sink.channels = Point, Mock(), [
+            reader.Channel("PM103", "power", "W", "float", 0, True),
+            reader.Channel("PM103", "temperature", "C", "float", 1, True),
+        ]
+        sink.measurement, sink.setup, sink.bucket, sink.org = "m", "s", "b", "o"
+        sink._write_now(datetime.now(timezone.utc), [0.5, float("nan")])
+        points = sink._write_api.write.call_args.kwargs["record"]
+        self.assertEqual(len(points), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

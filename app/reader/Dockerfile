@@ -6,5 +6,5 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 COPY requirements.txt ./
 RUN python -m pip install --no-cache-dir --requirement requirements.txt
-COPY serial_reader.py reader_manager.py ./
+COPY serial_reader.py reader_manager.py pm1xx.py ./
 CMD ["python", "/app/serial_reader.py", "--help"]

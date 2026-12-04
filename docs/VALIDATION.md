@@ -62,6 +62,31 @@ generated files in `app/runtime/`; `.gitignore` added; scaffold helpers removed)
 - Not run here: real `docker compose` (path resolution checked against the
   Docker documentation), `dashboard.ps1`, and the packaging scripts.
 
+## 2026-12-03 update: Thorlabs power meters (`pm1xx` readers)
+
+- New `app/reader/pm1xx.py` following pm1xx_datalogger's SCPI usage; readers
+  with a `pm1xx:` block poll the meter at `sample_rate_hz`.
+- 54 Python unit tests pass (18 new): settings validation, `*IDN?` parsing,
+  meter selection (`auto`, serial, VISA resource, none/several connected),
+  wavelength/bandwidth applied and read back, temperature only when the head
+  reports it, metadata file beside CSV or ROOT, `reconnected_utc` after a
+  simulated USB drop-out, NaN values not sent to InfluxDB, compose overlay with
+  `/dev/bus/usb` and `c 189:* rmw`, dashboard section title, `configure` questions.
+- A 2-second run at 20 Hz against the simulated meter wrote 41 rows to CSV and
+  ROOT, the metadata file, and only `power` (temperature `plot: false`) to a local
+  InfluxDB endpoint. The serial reader was re-run through a pseudo-terminal after
+  the output refactor: same output, no metadata file.
+- Through `dashboard.sh` on the Linux path with stand-in `docker`:
+  `examples/pm103-power-meter.yaml` validates, selftests, generates the `Laser`
+  dashboard, and `start` warns that no Thorlabs USB device is present.
+- With the real pyvisa-py backend and no meter attached, discovery reports
+  "No Thorlabs power meter was found on USB". pyvisa-py 0.8.1 detaches the
+  kernel `usbtmc` driver itself and loads libusb from `libusb-package`.
+- Not tested: a real PM103, the reader container's USB access on a Raspberry
+  Pi, Windows, and the packaged executables (hidden imports added for
+  `pyvisa_py` and `libusb_package`). The bandwidth read-back query
+  (`INP:PDI:FILT:LPAS:STAT?`) is recorded uninterpreted.
+
 ## 2026-12-03 update: `configure` and starter configuration
 
 - The starter (`examples/readers.starter.yaml` = shipped `config/readers.yaml`)

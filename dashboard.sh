@@ -175,6 +175,15 @@ generate_linux_compose() {
         [[ -e "$port" ]] || die "Configured serial port does not exist: $port. Run '$0 configure'."
         [[ -r "$port" && -w "$port" ]] || die "No read/write access to $port. Add your user to dialout and log in again."
     done
+    # Power-meter readers use USB, not a serial port: warn if no Thorlabs device
+    # (USB vendor 1313) is plugged in. The reader itself keeps retrying.
+    local meters
+    meters="$(docker run --rm -v "$PROJECT_DIR:/project:ro" -w /project "$READER_IMAGE" \
+        python /app/reader_manager.py --config /project/config/readers.yaml --project-root /project --print-meters)"
+    if [[ -n "$meters" ]] && ! grep -qsix '1313' /sys/bus/usb/devices/*/idVendor; then
+        echo "WARNING: a power-meter reader is enabled but no Thorlabs USB device is connected;"
+        echo "         the reader starts anyway and keeps retrying until the meter is plugged in."
+    fi
     # The overlay's ../data and ../config paths are relative to app/ (the folder of
     # the first Compose file). Refuse to start if Compose resolved them inside app/.
     if compose_linux config 2>/dev/null | grep -Fq "source: $APP_DIR/data"; then

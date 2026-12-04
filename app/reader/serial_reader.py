@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Read flat numeric sensor lines and write CSV, ROOT, and InfluxDB in parallel."""
+"""Read flat numeric sensor lines, or poll a Thorlabs power meter, and write
+CSV, ROOT, and InfluxDB in parallel."""
 
 from __future__ import annotations
 
@@ -58,6 +59,21 @@ def should_stop(stop_file: str | None = None) -> bool:
     return STOP_REQUESTED or bool(stop_file and Path(stop_file).exists())
 
 
+def load_pm1xx() -> Any:
+    """Import the power-meter module that sits next to this file."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import pm1xx
+
+    return pm1xx
+
+
+def is_power_meter(config: dict[str, Any]) -> bool:
+    """A reader with a `pm1xx:` block polls a Thorlabs power meter instead of a serial line."""
+    return "pm1xx" in config
+
+
 def load_selected_config(config_path: Path, reader_name: str | None = None) -> dict[str, Any]:
     with config_path.open("r", encoding="utf-8") as stream:
         config = yaml.safe_load(stream)
@@ -73,7 +89,10 @@ def load_selected_config(config_path: Path, reader_name: str | None = None) -> d
         defaults = config.get("defaults", {}) or {}
         if not isinstance(defaults, dict):
             raise ValueError("Configuration defaults must be a mapping")
-        return {**defaults, **selected}
+        merged = {**defaults, **selected}
+        if is_power_meter(merged) and "sensors" not in merged:
+            merged["sensors"] = load_pm1xx().default_sensors()
+        return merged
     return config
 
 
@@ -148,7 +167,20 @@ def load_layout(
             channels.append(channel)
 
     if not channels:
-        raise ValueError("No enabled sensor channels were found")
+        raise ValueError(
+            "No enabled sensor channels were found (each sensor needs enabled: true "
+            "and at least one field without skip: true)"
+        )
+    if is_power_meter(config):
+        quantities = load_pm1xx().QUANTITIES
+        for channel in channels:
+            if channel.name not in quantities:
+                raise ValueError(
+                    f"Power-meter field {channel.display_name} must be named "
+                    + " or ".join(sorted(quantities))
+                )
+            if channel.dtype != "float":
+                raise ValueError(f"Power-meter field {channel.display_name} must not set type: int")
     return channels, column
 
 
@@ -307,6 +339,7 @@ class RootSink:
         channels: Sequence[Channel],
         batch_size: int = 64,
         session_stamp: str | None = None,
+        extra_metadata: dict[str, str] | None = None,
     ) -> None:
         if batch_size < 1:
             raise ValueError("ROOT batch size must be at least 1")
@@ -338,6 +371,7 @@ class RootSink:
                     }
                     for channel in self.channels
                 ],
+                **({"instrument": extra_metadata} if extra_metadata else {}),
             },
             indent=2,
         )
@@ -424,7 +458,7 @@ class InfluxSink:
     def _write_now(self, timestamp: datetime, values: Sequence[int | float]) -> None:
         points = []
         for channel, value in zip(self.channels, values):
-            if not channel.plot:
+            if not channel.plot or not math.isfinite(float(value)):
                 continue
             points.append(
                 self._Point(self.measurement)
@@ -514,7 +548,144 @@ def resolve_rotation_hours(args: argparse.Namespace) -> tuple[float, float]:
     return csv_hours, root_hours
 
 
+def write_metadata_file(data_path: Path, metadata: dict[str, str]) -> Path:
+    """Write <data file stem>_metadata.csv next to a data file (key,value rows)."""
+    path = data_path.with_name(f"{data_path.stem}_metadata.csv")
+    with path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["key", "value"])
+        writer.writerow(["data_file", data_path.name])
+        writer.writerow(["file_started_utc", datetime.now(timezone.utc).isoformat()])
+        for key, value in metadata.items():
+            writer.writerow([key, value])
+    return path
+
+
+def append_metadata(path: Path, key: str, value: str) -> None:
+    with path.open("a", newline="", encoding="utf-8") as stream:
+        csv.writer(stream).writerow([key, value])
+
+
+class Outputs:
+    """The selected CSV/ROOT files plus InfluxDB, with rotation.
+
+    When `metadata` is given (power-meter readers), every new data file gets a
+    <file>_metadata.csv next to it: beside the CSV file, or beside the ROOT file
+    when CSV is not selected. ROOT files also carry it inside their metadata.
+    """
+
+    def __init__(
+        self,
+        *,
+        data_dir: Path,
+        basename: str,
+        channels: Sequence[Channel],
+        outputs: set[str],
+        root_batch_size: int,
+        csv_rotate_hours: float,
+        root_rotate_hours: float,
+        influx_sink: "InfluxSink | None",
+        metadata: dict[str, str] | None = None,
+    ) -> None:
+        self.data_dir = data_dir
+        self.basename = basename
+        self.channels = list(channels)
+        self.outputs = set(outputs)
+        self.root_batch_size = root_batch_size
+        self.csv_rotate_hours = csv_rotate_hours
+        self.root_rotate_hours = root_rotate_hours
+        self.influx_sink = influx_sink
+        self.metadata = metadata
+        self.metadata_path: Path | None = None
+        self.csv_sink: CsvSink | None = None
+        self.root_sink: RootSink | None = None
+        try:
+            if "csv" in self.outputs:
+                self.csv_sink = self._open_csv()
+            if "root" in self.outputs:
+                self.root_sink = self._open_root()
+        except Exception:
+            self.close()
+            raise
+        now = time.monotonic()
+        self.csv_next = now + csv_rotate_hours * 3600 if self.csv_sink and csv_rotate_hours > 0 else None
+        self.root_next = now + root_rotate_hours * 3600 if self.root_sink and root_rotate_hours > 0 else None
+
+    def _open_csv(self) -> CsvSink:
+        sink = CsvSink(self.data_dir / "csv", self.basename, self.channels)
+        if self.metadata is not None:
+            self.metadata_path = write_metadata_file(sink.path, self.metadata)
+        return sink
+
+    def _open_root(self) -> RootSink:
+        sink = RootSink(
+            self.data_dir / "root",
+            self.basename,
+            self.channels,
+            batch_size=self.root_batch_size,
+            extra_metadata=self.metadata,
+        )
+        if self.metadata is not None and "csv" not in self.outputs:
+            self.metadata_path = write_metadata_file(sink.path, self.metadata)
+        return sink
+
+    def note(self, key: str, value: str) -> None:
+        """Add one line (such as reconnected_utc) to the current metadata file."""
+        if self.metadata_path is not None:
+            append_metadata(self.metadata_path, key, value)
+
+    def describe(self) -> None:
+        print(f"  Saved files: {','.join(sorted(self.outputs))}")
+        if self.csv_sink:
+            print(f"  CSV:         {self.csv_sink.path}")
+        if self.root_sink:
+            print(f"  ROOT:        {self.root_sink.path}")
+        if self.metadata_path:
+            print(f"  Metadata:    {self.metadata_path}")
+        if self.csv_sink:
+            print("  CSV rotation: " + ("disabled" if self.csv_rotate_hours == 0 else f"{self.csv_rotate_hours:g} h"))
+        if self.root_sink:
+            print("  ROOT rotation: " + ("disabled" if self.root_rotate_hours == 0 else f"{self.root_rotate_hours:g} h"))
+
+    def write(self, timestamp: datetime, values: Sequence[int | float]) -> None:
+        now = time.monotonic()
+        if self.csv_sink is not None and self.csv_next is not None and now >= self.csv_next:
+            self.csv_sink.close()
+            self.csv_sink = None
+            self.csv_sink = self._open_csv()
+            self.csv_next = now + self.csv_rotate_hours * 3600
+            print(f"Rotated CSV:  {self.csv_sink.path}", flush=True)
+        if self.root_sink is not None and self.root_next is not None and now >= self.root_next:
+            self.root_sink.close()
+            self.root_sink = None
+            self.root_sink = self._open_root()
+            self.root_next = now + self.root_rotate_hours * 3600
+            print(f"Rotated ROOT: {self.root_sink.path}", flush=True)
+        if self.csv_sink:
+            self.csv_sink.write(timestamp, values)
+        if self.root_sink:
+            self.root_sink.write(timestamp, values)
+        if self.influx_sink:
+            self.influx_sink.write(timestamp, values)
+
+    def close(self) -> None:
+        try:
+            if self.root_sink:
+                self.root_sink.close()
+        finally:
+            try:
+                if self.csv_sink:
+                    self.csv_sink.close()
+            finally:
+                if self.influx_sink:
+                    self.influx_sink.close()
+
+
 def run_reader(args: argparse.Namespace) -> int:
+    config = load_selected_config(Path(args.config).resolve(), args.reader)
+    if is_power_meter(config):
+        return run_power_meter_reader(args, config)
+
     import serial
 
     channels, columns = load_layout(Path(args.config).resolve(), args.reader)
@@ -525,18 +696,6 @@ def run_reader(args: argparse.Namespace) -> int:
     if args.device_reset_seconds < 0:
         raise ValueError("--device-reset-seconds may not be negative")
     influx_url, influx_token, influx_org, influx_bucket = validate_environment(args.bucket)
-    data_dir = Path(args.data_dir).resolve()
-    def open_csv_sink() -> CsvSink:
-        return CsvSink(data_dir / "csv", basename, channels)
-
-    def open_root_sink() -> RootSink:
-        return RootSink(
-            data_dir / "root",
-            basename,
-            channels,
-            batch_size=args.root_batch_size,
-        )
-
     influx_sink = InfluxSink(
         url=influx_url,
         token=influx_token,
@@ -547,18 +706,16 @@ def run_reader(args: argparse.Namespace) -> int:
         channels=channels,
         queue_size=args.influx_queue_size,
     )
-    csv_sink: CsvSink | None = None
-    root_sink: RootSink | None = None
-    try:
-        if "csv" in outputs:
-            csv_sink = open_csv_sink()
-        if "root" in outputs:
-            root_sink = open_root_sink()
-    except Exception:
-        if csv_sink:
-            csv_sink.close()
-        influx_sink.close()
-        raise
+    files = Outputs(
+        data_dir=Path(args.data_dir).resolve(),
+        basename=basename,
+        channels=channels,
+        outputs=outputs,
+        root_batch_size=args.root_batch_size,
+        csv_rotate_hours=csv_rotate_hours,
+        root_rotate_hours=root_rotate_hours,
+        influx_sink=influx_sink,
+    )
 
     print("Serial sensor reader")
     print(f"  Serial:      {args.serial} @ {args.baudrate}")
@@ -571,38 +728,13 @@ def run_reader(args: argparse.Namespace) -> int:
         f"{len(channels)} saved values"
     )
     print(f"  Delimiter:   {delimiter!r}")
-    print(f"  Saved files: {','.join(sorted(outputs))}")
-    if csv_sink:
-        print(f"  CSV:         {csv_sink.path}")
-    if root_sink:
-        print(f"  ROOT:        {root_sink.path}")
+    files.describe()
     print(f"  InfluxDB:    {influx_url} / {influx_bucket}")
     print(f"  Measurement: {args.measurement}")
-    if csv_sink:
-        print(
-            "  CSV rotation: "
-            + ("disabled" if csv_rotate_hours == 0 else f"{csv_rotate_hours:g} h")
-        )
-    if root_sink:
-        print(
-            "  ROOT rotation: "
-            + ("disabled" if root_rotate_hours == 0 else f"{root_rotate_hours:g} h")
-        )
 
     valid = 0
     invalid = 0
     last_status = time.monotonic()
-    csv_next_rotation = (
-        time.monotonic() + csv_rotate_hours * 3600
-        if csv_sink is not None and csv_rotate_hours > 0
-        else None
-    )
-    root_next_rotation = (
-        time.monotonic() + root_rotate_hours * 3600
-        if root_sink is not None and root_rotate_hours > 0
-        else None
-    )
-
     try:
         while not should_stop(args.stop_file):
             try:
@@ -635,32 +767,7 @@ def run_reader(args: argparse.Namespace) -> int:
                             continue
 
                         timestamp = datetime.now(timezone.utc)
-                        monotonic_now = time.monotonic()
-                        if (
-                            csv_sink is not None
-                            and csv_next_rotation is not None
-                            and monotonic_now >= csv_next_rotation
-                        ):
-                            csv_sink.close()
-                            csv_sink = None
-                            csv_sink = open_csv_sink()
-                            csv_next_rotation = monotonic_now + csv_rotate_hours * 3600
-                            print(f"Rotated CSV:  {csv_sink.path}", flush=True)
-                        if (
-                            root_sink is not None
-                            and root_next_rotation is not None
-                            and monotonic_now >= root_next_rotation
-                        ):
-                            root_sink.close()
-                            root_sink = None
-                            root_sink = open_root_sink()
-                            root_next_rotation = monotonic_now + root_rotate_hours * 3600
-                            print(f"Rotated ROOT: {root_sink.path}", flush=True)
-                        if csv_sink:
-                            csv_sink.write(timestamp, values)
-                        if root_sink:
-                            root_sink.write(timestamp, values)
-                        influx_sink.write(timestamp, values)
+                        files.write(timestamp, values)
                         valid += 1
                         if time.monotonic() - last_status >= args.status_seconds:
                             print(f"[{timestamp.isoformat()}] valid={valid}, invalid={invalid}")
@@ -669,21 +776,187 @@ def run_reader(args: argparse.Namespace) -> int:
                 print(f"[SERIAL ERROR] {error}; retrying in {args.reconnect_seconds}s")
                 time.sleep(args.reconnect_seconds)
     finally:
-        try:
-            if root_sink:
-                root_sink.close()
-        finally:
-            try:
-                if csv_sink:
-                    csv_sink.close()
-            finally:
-                influx_sink.close()
+        files.close()
         print(f"Stopped. valid={valid}, invalid={invalid}")
+    return 0
+
+
+def wait_or_stop(seconds: float, stop_file: str | None) -> None:
+    """Sleep up to `seconds`, waking early when a stop is requested."""
+    deadline = time.monotonic() + seconds
+    while not should_stop(stop_file):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.25, remaining))
+
+
+def power_meter(args: argparse.Namespace, config: dict[str, Any]) -> Any:
+    """Build the Pm1xxMeter for a reader (simulated with --simulate-meter)."""
+    pm1xx = load_pm1xx()
+    settings = pm1xx.parse_settings(config.get("pm1xx"), args.reader or "")
+    factory = (lambda backend: pm1xx.SimulatedResourceManager()) if args.simulate_meter else None
+    return pm1xx.Pm1xxMeter(args.serial or "auto", settings, factory)
+
+
+def run_power_meter_reader(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    """Poll a Thorlabs power meter at a fixed rate and write the usual outputs.
+
+    Files are opened once the meter has answered, so their metadata holds the
+    real meter, sensor head, wavelength, and bandwidth. After a disconnect the
+    reader reconnects and adds a reconnected_utc line to the metadata file.
+    """
+    channels, _ = load_layout(Path(args.config).resolve(), args.reader)
+    outputs = parse_outputs(args.outputs)
+    basename = validate_basename(args.file)
+    csv_rotate_hours, root_rotate_hours = resolve_rotation_hours(args)
+    influx_url, influx_token, influx_org, influx_bucket = validate_environment(args.bucket)
+    meter = power_meter(args, config)
+    period = 1.0 / meter.settings.sample_rate_hz
+    influx_sink = InfluxSink(
+        url=influx_url,
+        token=influx_token,
+        org=influx_org,
+        bucket=influx_bucket,
+        measurement=args.measurement,
+        setup=args.setup,
+        channels=channels,
+        queue_size=args.influx_queue_size,
+    )
+    base_metadata = {
+        "reader": str(args.reader or ""),
+        "setup": args.setup,
+        "measurement": args.measurement,
+        "fields": ",".join(f"{c.display_name} [{c.unit}]" for c in channels),
+    }
+
+    print("Power-meter reader")
+    print(f"  Meter:       {meter.port}{' (simulated)' if args.simulate_meter else ''}")
+    print(f"  Rate:        {meter.settings.sample_rate_hz:g} Hz")
+    print(f"  Wavelength:  {meter.settings.wavelength_nm if meter.settings.wavelength_nm is not None else 'unchanged'}")
+    print(f"  Bandwidth:   {meter.settings.bandwidth or 'unchanged'}")
+    print(f"  Fields:      {', '.join(c.display_name for c in channels)}")
+    print(f"  InfluxDB:    {influx_url} / {influx_bucket}")
+
+    files: Outputs | None = None
+    samples = 0
+    errors = 0
+    last_status = time.monotonic()
+    last_behind = 0.0
+    try:
+        while not should_stop(args.stop_file):
+            try:
+                print(f"Connecting to power meter ({meter.port})...", flush=True)
+                info = meter.connect()
+                print(
+                    f"Connected: {info['meter_model']} {info['meter_serial']} "
+                    f"({info['visa_resource']}), wavelength {info['wavelength_nm_set']} nm, "
+                    f"bandwidth {info['bandwidth_set']}, temperature sensor {info['temperature_supported']}",
+                    flush=True,
+                )
+                if any(c.name == "temperature" for c in channels) and not meter.temperature_supported:
+                    print("[NOTE] This sensor head has no temperature sensor; temperature is saved as nan "
+                          "and not sent to Grafana.", flush=True)
+                metadata = {**base_metadata, **info}
+                if files is None:
+                    files = Outputs(
+                        data_dir=Path(args.data_dir).resolve(),
+                        basename=basename,
+                        channels=channels,
+                        outputs=outputs,
+                        root_batch_size=args.root_batch_size,
+                        csv_rotate_hours=csv_rotate_hours,
+                        root_rotate_hours=root_rotate_hours,
+                        influx_sink=influx_sink,
+                        metadata=metadata,
+                    )
+                    files.describe()
+                else:
+                    files.metadata = metadata
+                    files.note("reconnected_utc", info["meter_connected_utc"])
+                next_time = time.monotonic()
+                while not should_stop(args.stop_file):
+                    values = [meter.read(channel.name) for channel in channels]
+                    timestamp = datetime.now(timezone.utc)
+                    files.write(timestamp, values)
+                    samples += 1
+                    now = time.monotonic()
+                    if now - last_status >= args.status_seconds:
+                        print(f"[{timestamp.isoformat()}] samples={samples}, meter errors={errors}", flush=True)
+                        last_status = now
+                    next_time += period
+                    delay = next_time - time.monotonic()
+                    if delay > 0:
+                        wait_or_stop(delay, args.stop_file)
+                    elif -delay > period:
+                        if now - last_behind >= 10:
+                            print(f"[RATE] The meter cannot keep up with {meter.settings.sample_rate_hz:g} Hz; "
+                                  "samples are taken as fast as it answers.", flush=True)
+                            last_behind = now
+                        next_time = time.monotonic()
+            except Exception as error:  # USB/VISA errors, meter unplugged or missing
+                errors += 1
+                print(f"[METER ERROR] {error}; retrying in {args.reconnect_seconds}s", flush=True)
+                meter.close()
+                wait_or_stop(args.reconnect_seconds, args.stop_file)
+    finally:
+        meter.close()
+        if files is not None:
+            files.close()
+        else:
+            influx_sink.close()
+        print(f"Stopped. samples={samples}, meter errors={errors}")
+    return 0
+
+
+def self_test_power_meter(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    """Selftest for a power-meter reader: a simulated meter, real files and metadata."""
+    channels, _ = load_layout(Path(args.config).resolve(), args.reader)
+    outputs = parse_outputs(args.outputs)
+    pm1xx = load_pm1xx()
+    settings = pm1xx.parse_settings(config.get("pm1xx"), args.reader or "")
+    meter = pm1xx.Pm1xxMeter("auto", settings, lambda backend: pm1xx.SimulatedResourceManager())
+    info = meter.connect()
+    files = Outputs(
+        data_dir=Path(args.data_dir).resolve() / "self-test",
+        basename="self_test",
+        channels=channels,
+        outputs=outputs,
+        root_batch_size=1,
+        csv_rotate_hours=0,
+        root_rotate_hours=0,
+        influx_sink=None,
+        metadata={"reader": str(args.reader or ""), **info},
+    )
+    files.write(datetime.now(timezone.utc), [meter.read(c.name) for c in channels])
+    files.close()
+    meter.close()
+    paths: list[str] = []
+    if files.csv_sink:
+        if len(files.csv_sink.path.read_text(encoding="utf-8").splitlines()) != 2:
+            raise RuntimeError("CSV self-test did not write one data row")
+        paths.append(f"CSV:      {files.csv_sink.path}")
+    if files.root_sink:
+        with uproot.open(files.root_sink.path) as root_file:
+            if root_file["sensor_data"].num_entries != 1:
+                raise RuntimeError("ROOT self-test entry count is not 1")
+            if "instrument" not in json.loads(str(root_file["metadata"])):
+                raise RuntimeError("ROOT self-test file has no instrument metadata")
+        paths.append(f"ROOT:     {files.root_sink.path}")
+    if files.metadata_path is None or "meter_serial" not in files.metadata_path.read_text(encoding="utf-8"):
+        raise RuntimeError("Power-meter metadata file was not written")
+    paths.append(f"Metadata: {files.metadata_path}")
+    paths.append(f"Power meter (simulated): {', '.join(c.display_name for c in channels)}; "
+                 f"{settings.sample_rate_hz:g} Hz")
+    print("SELF-TEST PASS\n" + "\n".join(paths))
     return 0
 
 
 def self_test(args: argparse.Namespace) -> int:
     config_path = Path(args.config).resolve()
+    config = load_selected_config(config_path, args.reader)
+    if is_power_meter(config):
+        return self_test_power_meter(args, config)
     channels, columns = load_layout(config_path, args.reader)
     outputs = parse_outputs(args.outputs)
     delimiter = effective_delimiter(args)
@@ -742,7 +1015,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Flat numeric-line serial logger with CSV, ROOT, and InfluxDB outputs"
     )
-    parser.add_argument("--serial", help="COM5, /dev/ttyACM0, /dev/ttyUSB0, etc.")
+    parser.add_argument(
+        "--serial",
+        help="Serial port (COM5, /dev/ttyACM0, ...), or for a power-meter reader: auto, "
+        "the meter serial number, or its VISA resource",
+    )
     parser.add_argument("--baudrate", type=int, default=115200)
     parser.add_argument("--file", default="sensor_data", help="Output basename")
     parser.add_argument("--bucket", default=None)
@@ -791,6 +1068,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--status-seconds", type=float, default=1800.0)
     parser.add_argument("--stop-file", default=None, help="Optional graceful-stop flag file")
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument(
+        "--simulate-meter",
+        action="store_true",
+        help="Power-meter readers: use a simulated Thorlabs meter (testing without hardware)",
+    )
     return parser
 
 

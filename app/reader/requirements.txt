@@ -3,3 +3,13 @@ influxdb-client>=1.49,<2
 PyYAML>=6.0,<7
 numpy>=2.0,<3
 uproot>=5.6,<6
+# Thorlabs power meters (pm1xx readers): VISA over USB, with libusb bundled
+pyvisa>=1.13,<2
+pyvisa-py>=0.7,<1
+pyusb>=1.2,<2
+libusb-package>=1.0.26,<2
+# Also installed by pm1xx_datalogger: pyvisa-py's network-instrument discovery
+# (zeroconf, psutil) and its plotting library (matplotlib, not used by the reader)
+zeroconf>=0.130,<1
+psutil>=5.9,<8
+matplotlib>=3.8,<4

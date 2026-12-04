@@ -273,6 +273,70 @@ file after that many hours (`0` = never).
 
 Grafana shows the new dashboards within about 30 seconds.
 
+## Thorlabs power meters (PM100, PM103, PM400)
+
+A Thorlabs power meter on USB is one more reader in `config/readers.yaml`. The
+`pm1xx:` block makes the reader ask the meter for a reading at a fixed rate
+instead of reading lines from a serial port. The commands follow
+[pm1xx_datalogger](https://github.com/jairodre/pm1xx_datalogger).
+
+```yaml
+readers:
+  laser_power:
+    enabled: true
+    port: auto                 # the only connected meter, or its serial number (P0044739)
+    dashboard: Laser           # optional, as for any reader
+    setup: laser_setup
+    output_basename: laser_power
+    pm1xx:
+      sample_rate_hz: 10       # readings per second
+      wavelength_nm: 1470      # set on the meter when it connects
+      bandwidth: high          # high or low
+    sensors:
+      PM103:
+        enabled: true
+        title: Optical power
+        channels: 2
+        fields:
+          - {name: power, unit: W}
+          - {name: temperature, unit: C, plot: false}   # only if the sensor head reports it
+```
+
+- `port:` is not a `/dev` path: the meter is found on USB. With several meters
+  connected, give each reader its meter's serial number.
+- Fields must be named `power` and/or `temperature`. Without `sensors:`, the
+  reader logs `power` in W in a graph titled "Optical power".
+- `delimiter`, `baudrate`, and `sample_line` do not apply to power meters.
+- Leaving out `wavelength_nm` or `bandwidth` keeps the meter's current setting.
+
+**Files.** Next to each data file, a metadata file with the same name plus
+`_metadata` records the meter and its settings:
+
+```text
+data/csv/laser_power_20261203T175300_123456Z.csv            timestamp_utc, timestamp_ns, PM103.power, PM103.temperature
+data/csv/laser_power_20261203T175300_123456Z_metadata.csv   key,value rows:
+    data_file, file_started_utc, reader, setup, measurement, fields,
+    meter_connected_utc, meter_model, meter_serial, meter_firmware, visa_resource,
+    sensor_head, wavelength_nm_requested, wavelength_nm_set, bandwidth_requested,
+    bandwidth_set, bandwidth_readback, range_mode, sample_rate_hz,
+    temperature_supported, and a reconnected_utc line after each reconnect
+```
+
+The ROOT file carries the same metadata. A new data file (rotation or restart)
+gets its own metadata file. If the meter is unplugged, the reader keeps
+retrying and continues in the same files when it is back.
+
+**Platforms.** The reader uses `pyvisa` with `pyvisa-py`; libusb comes with the
+`libusb-package` Python package, so nothing else is installed on the Raspberry
+Pi or the Mac. On the Pi the reader container gets the USB bus, and
+`./dashboard.sh start` warns if no Thorlabs device is plugged in. On Windows the
+meter is reached as in pm1xx_datalogger; if it is not found, install the
+Thorlabs/NI-VISA driver and set `visa_backend: "@ivi"` in the `pm1xx:` block.
+
+**Without the meter.** `./dashboard.sh selftest` uses a simulated PM103 and
+writes test data and metadata files, so the settings can be checked before the
+meter is connected. A ready-to-copy file is `examples/pm103-power-meter.yaml`.
+
 ## Daily commands
 
 Linux/Raspberry Pi/macOS commands use `./dashboard.sh`; Windows uses
@@ -318,6 +382,7 @@ lab-dashboard/
 │   ├── current-sensor-tab-11-values.yaml
 │   ├── scale.yaml
 │   ├── two-devices-two-dashboards.yaml
+│   ├── pm103-power-meter.yaml
 │   └── env.example               what .env contains
 │
 ├── data/                    OUTPUT your CSV and ROOT files
@@ -328,7 +393,7 @@ lab-dashboard/
 │
 └── app/                     DON'T TOUCH   code and files the system creates
     ├── compose.yaml              InfluxDB + Grafana services
-    ├── reader/                   serial_reader.py, reader_manager.py, Dockerfile, requirements
+    ├── reader/                   serial_reader.py, reader_manager.py, pm1xx.py, Dockerfile, requirements
     │   └── bin/                  optional packaged macOS/Windows programs
     ├── grafana/
     │   ├── provisioning/         datasource + dashboard-folder registration

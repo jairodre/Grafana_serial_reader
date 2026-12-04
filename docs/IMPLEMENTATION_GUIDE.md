@@ -352,6 +352,7 @@ lab-dashboard/
 │   ├── current-sensor-tab-11-values.yaml
 │   ├── scale.yaml
 │   ├── two-devices-two-dashboards.yaml
+│   ├── pm103-power-meter.yaml
 │   └── env.example               what .env contains
 │
 ├── data/                    OUTPUT your CSV and ROOT files
@@ -362,7 +363,7 @@ lab-dashboard/
 │
 └── app/                     DON'T TOUCH   code and files the system creates
     ├── compose.yaml              InfluxDB + Grafana services
-    ├── reader/                   serial_reader.py, reader_manager.py, Dockerfile, requirements
+    ├── reader/                   serial_reader.py, reader_manager.py, pm1xx.py, Dockerfile, requirements
     │   └── bin/                  optional packaged macOS/Windows programs
     ├── grafana/
     │   ├── provisioning/         datasource + dashboard-folder registration
@@ -601,7 +602,7 @@ The reader has project-specific Python code and packages. Its Dockerfile says:
 FROM python:3.12-slim
 COPY requirements.txt ./
 RUN python -m pip install --no-cache-dir --requirement requirements.txt
-COPY serial_reader.py reader_manager.py ./
+COPY serial_reader.py reader_manager.py pm1xx.py ./
 ```
 
 It starts from a small Python image, installs the packages in `app/reader/requirements.txt`, and copies the two Python programs. `dashboard.sh` builds it as:
@@ -804,6 +805,47 @@ After any edit:
 ./dashboard.sh selftest
 ./dashboard.sh resetscripts
 ```
+
+---
+
+### Power-meter readers: `pm1xx`
+
+A reader with a `pm1xx:` block reads a Thorlabs PM100/PM103/PM400-family power
+meter over USB (VISA/USBTMC) instead of a serial line. It is still one reader:
+its own process or container, its own section in Grafana, its own files.
+
+| Setting | Meaning |
+|---|---|
+| `port` | `auto` (default; the only connected meter), the meter serial number (`P0044739`), or a full VISA resource |
+| `pm1xx.sample_rate_hz` | Readings per second (default 10, at most 1000); the reader warns in its log if the meter cannot keep up |
+| `pm1xx.wavelength_nm` | Sent as `SENSE:CORR:WAV` when the meter connects; omitted = keep the meter's setting |
+| `pm1xx.bandwidth` | `high` or `low`, sent with the same command fallbacks as pm1xx_datalogger; omitted = unchanged |
+| `pm1xx.visa_backend` | pyvisa backend, default `@py` (pyvisa-py); `@ivi` uses an installed NI-VISA |
+| fields | named `power` (`MEAS:POW?`, W) and/or `temperature` (`MEAS:TEMP?`, °C, only when the sensor head reports a temperature sensor; otherwise saved as `nan` and not sent to Grafana); default: one `power` field |
+
+`delimiter`, `baudrate`, `device_reset_seconds`, and `sample_line` are not used.
+The meter is identified with `*IDN?`; `SYST:SENS:IDN?` gives the sensor head and
+its temperature capability; `SENS:POW:RANG:AUTO?` gives the range mode. The
+wavelength is read back after setting it. The bandwidth command used is
+recorded as `bandwidth_set`, and the answer to `INP:PDI:FILT:LPAS:STAT?` as
+`bandwidth_readback` (or "not reported by the meter"), uninterpreted.
+
+The reader opens its files only once the meter has answered, so the metadata
+always describes the real meter. Every new data file gets
+`<data file>_metadata.csv` (`key,value` rows) beside the CSV file, or beside the
+ROOT file when CSV is not selected; ROOT files also store it under
+`instrument` in their `metadata` object. After a disconnect the reader retries
+every `--reconnect-seconds`, continues in the same files, and appends a
+`reconnected_utc` line to the metadata file.
+
+On Linux/Raspberry Pi the reader container gets `/dev/bus/usb` and the rule
+`c 189:* rmw` (USB device nodes) instead of a serial device, so a replugged
+meter is found again. pyvisa-py detaches the kernel `usbtmc` driver itself, and
+`libusb-package` supplies libusb, so nothing is installed on the host. `start`
+prints a warning when a power-meter reader is enabled but no Thorlabs USB device
+(vendor `1313`) is present. `configure` asks the meter (auto or serial), rate,
+wavelength, and bandwidth for power-meter readers. `selftest` uses a simulated
+PM103; `serial_reader.py --simulate-meter` runs the full reader against it.
 
 ---
 
@@ -1354,7 +1396,7 @@ After `wipedatabase`, run `start`. InfluxDB sees an empty new volume and initial
 1. `configure` builds the reader image temporarily to run the manager interactively.
 2. `start` validates real `/dev/tty*` paths and read/write permissions.
 3. The manager generates `app/runtime/generated.linux.yaml`.
-4. Compose starts a reader container per enabled port.
+4. Compose starts a reader container per enabled port. Power-meter readers get the USB bus instead of a serial device.
 
 You normally need membership in the serial group:
 
@@ -1382,6 +1424,8 @@ Docker Desktop runs InfluxDB/Grafana. The PowerShell launcher runs the manager o
 app/reader/bin/reader-manager.exe
 app/reader/bin/serial-reader.exe
 ```
+
+Power-meter readers use pyvisa-py by default, as pm1xx_datalogger does; if the meter is not found, install the Thorlabs/NI-VISA driver and set `visa_backend: "@ivi"`.
 
 Use `COM5`, `COM6`, etc. Only one program can normally hold a COM port, so close Arduino Serial Monitor, PuTTY, VS Code serial monitors, and old readers first.
 
@@ -1988,8 +2032,11 @@ This version does not replay old database writes from CSV/ROOT automatically. Th
 | `validate_environment` | Requires Influx URL/org/bucket/token before live acquisition starts. |
 | `parse_outputs` | Turns `csv`, `root`, or `csv,root` CLI text into a validated set. |
 | `resolve_rotation_hours` | Uses independent rotations while supporting the old shared `--rotate-hours` fallback. |
-| `run_reader` | Main reconnect/read/parse/timestamp/rotate/write/status loop. Nested helpers open only selected local sinks. |
-| `self_test` | Parses the configured sample and creates temporary selected-format files without serial/Influx access. |
+| `Outputs` | Opens the selected CSV/ROOT files plus InfluxDB, rotates them, and for power meters writes `<file>_metadata.csv` and adds `reconnected_utc` lines. |
+| `run_reader` | Serial reconnect/read/parse/timestamp/write/status loop; hands readers with a `pm1xx:` block to `run_power_meter_reader`. |
+| `run_power_meter_reader` | Connects to the meter, opens the outputs with its metadata, polls the fields at `sample_rate_hz`, and reconnects after USB errors. |
+| `pm1xx.py` | Meter discovery and selection (`auto`, serial, VISA resource), wavelength/bandwidth setup with read-back, `MEAS:POW?`/`MEAS:TEMP?`, and `SimulatedResourceManager` for tests. |
+| `self_test` | Parses the configured sample (or, for a power meter, reads a simulated PM103) and creates temporary selected-format files without serial/Influx access. |
 | `build_parser` | Declares every serial-reader command-line argument and default. |
 | `main` | Installs signal handlers, chooses self-test/live mode, reports fatal errors, and returns exit status. |
 
@@ -2468,7 +2515,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY requirements.txt ./
 RUN python -m pip install --no-cache-dir --requirement requirements.txt
-COPY serial_reader.py reader_manager.py ./
+COPY serial_reader.py reader_manager.py pm1xx.py ./
 ```
 
 `FROM` chooses a compact Linux Python base. `ENV` disables `.pyc` files and makes log output immediately visible to Docker. `WORKDIR` makes `/app` the default directory. `COPY` copies files into the image; `RUN` happens during image build, not every reading. The final `CMD` only provides a harmless default; Compose/manager supplies the actual reader command.
@@ -2482,6 +2529,10 @@ COPY serial_reader.py reader_manager.py ./
 | `PyYAML` | Reads `readers.yaml` |
 | `numpy` | Numeric arrays/types for ROOT output |
 | `uproot` | Writes ROOT TTrees without a full ROOT installation |
+| `pyvisa`, `pyvisa-py` | Talk to Thorlabs power meters over USB (VISA/USBTMC) |
+| `pyusb`, `libusb-package` | USB access for pyvisa-py, with libusb included (nothing to install on the host) |
+| `zeroconf`, `psutil` | Same packages as pm1xx_datalogger; pyvisa-py uses them for network-instrument discovery (the reader only searches USB) |
+| `matplotlib` | Same packages as pm1xx_datalogger, for its plotting scripts; not used by the reader |
 
 `requirements-build.txt` adds PyInstaller only for building macOS/Windows standalone executables. It is not needed at normal Linux/Raspberry Pi runtime.
 
