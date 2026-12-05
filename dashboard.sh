@@ -429,7 +429,7 @@ self_test() {
 # Outlet states (read from the devices; nothing is switched) and each guard's state.
 show_guards() {
     if [[ "$OS" == "Linux" ]]; then
-        build_reader_image >/dev/null
+        build_reader_image >/dev/null 2>&1 || build_reader_image >/dev/null   # quiet unless it fails
         docker run --rm -v "$PROJECT_DIR:/project:ro" -w /project "$READER_IMAGE" \
             python /app/reader_manager.py --config /project/config/readers.yaml --project-root /project --guards
     else

@@ -730,7 +730,8 @@ class ReaderManagerTests(unittest.TestCase):
             logs.mkdir(parents=True)
             now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
             status = {"reader": "ch552", "updated": now, "stopped": False, "guards": [{
-                "guard": "Sensor.Total above 4", "unit": "A", "state": "tripped", "since": now,
+                "guard": "Sensor.Total above 4", "sensor": "Sensor", "field": "Total",
+                "unit": "A", "state": "tripped", "since": now,
                 "value": 4.21, "last_event": "trip", "last_event_time": now}]}
             (logs / "ch552_guards.json").write_text(json.dumps(status))
             text = run()
@@ -738,6 +739,23 @@ class ReaderManagerTests(unittest.TestCase):
             self.assertIn(f"last event: trip at {now}; does rack_outlet5_off, relay1_off", text)
             self.assertNotIn("no status yet", text)
             self.assertEqual(devices.bits, "01111")          # nothing was switched
+
+            # readers.yaml changed (4 -> 4.3) after the reader started
+            changed = json.loads(json.dumps(config))
+            changed["readers"]["ch552"]["sensors"]["Sensor"]["guards"][0]["above"] = 4.3
+            path.write_text(yaml.safe_dump(changed, sort_keys=False))
+            text = run()
+            self.assertIn("Sensor.Total above 4.3 A         TRIPPED since", text)
+            self.assertIn('the running reader still uses "Sensor.Total above 4" (readers.yaml changed '
+                          'after it started): run ./dashboard.sh resetscripts', text)
+            changed["readers"]["ch552"]["sensors"]["Sensor"]["guards"][0]["field"] = "Total"
+            changed["readers"]["ch552"]["sensors"]["Other"] = {"enabled": True, "fields": [{"name": "x"}],
+                                                               "guards": [{"above": 1, "do": ["relay1_off"]}]}
+            changed["readers"]["ch552"]["sample_line"] = "1,1"
+            path.write_text(yaml.safe_dump(changed, sort_keys=False))
+            self.assertIn("Other.x above 1                  not in the running reader: readers.yaml "
+                          "changed after it started; run ./dashboard.sh resetscripts", run())
+            path.write_text(yaml.safe_dump(config, sort_keys=False))
 
             status["updated"] = "2026-01-01 00:00:00 UTC"
             (logs / "ch552_guards.json").write_text(json.dumps(status))

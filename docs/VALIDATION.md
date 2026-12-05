@@ -74,7 +74,12 @@ generated files in `app/runtime/`; `.gitignore` added; scaffold helpers removed)
   status file, a tripped guard with unit, value, last event, actions, and dry
   run, a stale status (over 60 s), a stopped reader, and "No guards are
   configured"; nothing is switched. 100 Python and 4 shell tests pass.
-- `dashboard.ps1` received static review only. Not yet run on the Pi.
+- `dashboard.ps1` received static review only.
+- First run on the Pi: the netBooter's outlet state was read correctly and the
+  power-meter guard showed armed with its value; the CH552 guard showed "state
+  unknown" because its limit had been changed in `readers.yaml` after the reader
+  started. The command now says so (matching by sensor and field) and points to
+  `resetscripts`, and `guards` no longer prints the Docker build output.
 
 ## 2026-12-04 update: reader log files and Docker log limits
 

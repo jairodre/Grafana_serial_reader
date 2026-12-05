@@ -568,7 +568,9 @@ Guards:
 The guard states come from `data/logs/<reader>_guards.json`, which each reader
 refreshes every 10 seconds and on every change. The command says when a reader
 has stopped (the last known state is shown), has not updated for over a minute,
-or has not run with guards yet.
+or has not run with guards yet. A reader reads `readers.yaml` only when it
+starts: after you change a guard, the command shows "the running reader still
+uses ..." or "not in the running reader" until `./dashboard.sh resetscripts`.
 
 A complete setup is in `examples/guards-and-actions.yaml`. Your own scripts for
 `command` actions go in `scripts/` (on Linux it is mounted into the reader's

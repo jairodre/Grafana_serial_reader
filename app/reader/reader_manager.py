@@ -1606,6 +1606,14 @@ def _number_text(value: Any) -> str:
     return f"{value:.6g}" if isinstance(value, (int, float)) else "?"
 
 
+def _watched(entry: dict[str, Any]) -> tuple[str, str]:
+    """(sensor, field) of a status entry, from its keys or from its label "Sensor.field above 4"."""
+    if entry.get("sensor") and entry.get("field"):
+        return str(entry["sensor"]), str(entry["field"])
+    match = re.match(r"^(.+?)\.(.+) (?:above|below) ", str(entry.get("guard", "")))
+    return (match.group(1), match.group(2)) if match else ("", "")
+
+
 def show_guards(config_path: Path, project_root: Path) -> int:
     """./dashboard.sh guards: the outlet states, read now from the devices (nothing is
     switched), and each guard's state from data/logs/<reader>_guards.json."""
@@ -1663,17 +1671,29 @@ def show_guards(config_path: Path, project_root: Path) -> int:
         for guard in guards:
             unit = ""
             entry = next((e for e in entries if e.get("guard") == guard.label), None)
+            changed = None
+            if entry is None:
+                # The same field watched with other settings: readers.yaml changed after the
+                # reader started (it reads readers.yaml only when it starts).
+                entry = next((e for e in entries if _watched(e) == (guard.sensor, guard.field)), None)
+                if entry is not None:
+                    changed = entry.get("guard", "?")
             if entry is not None:
                 entries.remove(entry)
                 unit = f" {entry.get('unit')}" if entry.get("unit") else ""
             title = f"{guard.label}{unit}"
             flags = "  [dry run]" if guard.dry_run else ""
             if entry is None:
-                print(f"  {name:<{width}}  {title:<32} state unknown{flags}")
+                why = ("not in the running reader: readers.yaml changed after it started; "
+                       "run ./dashboard.sh resetscripts") if status is not None else "state unknown"
+                print(f"  {name:<{width}}  {title:<32} {why}{flags}")
                 continue
             state = "TRIPPED" if entry.get("state") == "tripped" else "armed"
             print(f"  {name:<{width}}  {title:<32} {state} since {entry.get('since', '?')}, "
                   f"now {_number_text(entry.get('value'))}{unit}{flags}")
+            if changed:
+                print(f"  {'':<{width}}  {'':<32} the running reader still uses \"{changed}\" "
+                      "(readers.yaml changed after it started): run ./dashboard.sh resetscripts")
             last = (f"last event: {entry['last_event']} at {entry['last_event_time']}"
                     if entry.get("last_event") else "no event yet")
             print(f"  {'':<{width}}  {'':<32} {last}; does {', '.join(guard_action.name for guard_action in guard.actions)}")
