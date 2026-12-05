@@ -16,7 +16,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
@@ -1123,6 +1123,125 @@ def self_test(args: argparse.Namespace) -> int:
     return 0
 
 
+class DailyLog:
+    """data/logs/<reader>_<YYYY-MM-DD>.log (UTC dates): every line the reader prints,
+    with a UTC timestamp. Files older than `keep_days` days are deleted; after
+    `max_bytes` in one day, further lines that day go only to the console."""
+
+    def __init__(self, directory: Path, name: str, keep_days: int, max_bytes: int) -> None:
+        self.directory = directory
+        self.name = re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("._") or "reader"
+        self.keep_days = keep_days
+        self.max_bytes = max_bytes
+        self._lock = threading.Lock()
+        self._day = ""
+        self._stream: Any = None
+        self._written = 0
+        self._capped = False
+        self._closed = False
+        self.directory.mkdir(parents=True, exist_ok=True)
+
+    def path_for(self, day: str) -> Path:
+        return self.directory / f"{self.name}_{day}.log"
+
+    def _open(self, day: str) -> None:
+        if self._stream is not None:
+            self._stream.close()
+        path = self.path_for(day)
+        self._stream = path.open("a", encoding="utf-8")
+        self._written = path.stat().st_size
+        self._capped = False
+        self._day = day
+        self._remove_old(day)
+
+    def _remove_old(self, today: str) -> None:
+        oldest = (datetime.strptime(today, "%Y-%m-%d") - timedelta(days=self.keep_days - 1)).strftime("%Y-%m-%d")
+        pattern = re.compile(rf"^{re.escape(self.name)}_(\d{{4}}-\d{{2}}-\d{{2}})\.log$")
+        for path in self.directory.iterdir():
+            match = pattern.match(path.name)
+            if match and match.group(1) < oldest:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+
+    def write_line(self, line: str) -> None:
+        now = datetime.now(timezone.utc)
+        day = now.strftime("%Y-%m-%d")
+        with self._lock:
+            try:
+                if self._closed:
+                    return
+                if day != self._day:
+                    self._open(day)
+                if self._capped:
+                    return
+                text = f"{now.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3]}Z {line}\n"
+                if self._written + len(text) > self.max_bytes:
+                    text = (f"{now.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3]}Z [LOG] daily limit of "
+                            f"{self.max_bytes / 1e6:g} MB reached; until midnight UTC new lines appear "
+                            "only in ./dashboard.sh logs\n")
+                    self._capped = True
+                self._stream.write(text)
+                self._stream.flush()
+                self._written += len(text)
+            except OSError:
+                pass  # a full or missing disk must never stop the acquisition
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            if self._stream is not None:
+                self._stream.close()
+                self._stream = None
+
+
+class TeeStream:
+    """Writes to the console stream and, line by line, to a DailyLog."""
+
+    def __init__(self, stream: Any, log: DailyLog) -> None:
+        self._stream = stream
+        self._log = log
+        self._pending = ""
+        self._lock = threading.Lock()
+
+    def write(self, text: str) -> int:
+        self._stream.write(text)
+        with self._lock:
+            self._pending += text
+            *lines, self._pending = self._pending.split("\n")
+        for line in lines:
+            self._log.write_line(line.rstrip("\r"))
+        return len(text)
+
+    def flush(self) -> None:
+        self._stream.flush()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
+def start_log_files(args: argparse.Namespace) -> DailyLog | None:
+    if not args.log_dir or args.log_days <= 0:
+        return None
+    log = DailyLog(Path(args.log_dir), str(args.reader or args.file), args.log_days,
+                   int(args.log_max_mb * 1_000_000))
+    sys.stdout = TeeStream(sys.stdout, log)
+    sys.stderr = TeeStream(sys.stderr, log)
+    print(f"  Log files:   {log.path_for(datetime.now(timezone.utc).strftime('%Y-%m-%d'))} "
+          f"(one per day, kept {args.log_days} days)")
+    return log
+
+
+def stop_log_files(log: DailyLog) -> None:
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name)
+        if isinstance(stream, TeeStream):
+            stream.flush()
+            setattr(sys, name, stream._stream)
+    log.close()
+
+
 def default_project_dir() -> Path:
     """Project folder when run from source (app/reader/reader.py); defaults only."""
     here = Path(__file__).resolve()
@@ -1185,6 +1304,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--device-reset-seconds", type=float, default=2.0)
     parser.add_argument("--status-seconds", type=float, default=1800.0)
     parser.add_argument("--stop-file", default=None, help="Optional graceful-stop flag file")
+    parser.add_argument("--log-dir", default=None,
+                        help="Also write every printed line to <dir>/<reader>_<YYYY-MM-DD>.log")
+    parser.add_argument("--log-days", type=int, default=30, help="Days of log files to keep (0 = none)")
+    parser.add_argument("--log-max-mb", type=float, default=50.0, help="Log text per day at most (MB)")
     parser.add_argument(
         "--project-root",
         default=str(default_project_dir()),
@@ -1203,17 +1326,22 @@ def main(argv: Iterable[str] | None = None) -> int:
     signal.signal(signal.SIGINT, request_stop)
     signal.signal(signal.SIGTERM, request_stop)
     args = build_parser().parse_args(argv)
+    log: DailyLog | None = None
     try:
         if args.self_test:
             return self_test(args)
         if not args.serial:
             raise ValueError("--serial is required unless --self-test is used")
+        log = start_log_files(args)
         return run_reader(args)
     except KeyboardInterrupt:
         return 0
     except Exception as error:
-        print(f"FATAL: {error}", file=sys.stderr)
+        print(f"FATAL: {error}", file=sys.stderr)   # also lands in the log file
         return 1
+    finally:
+        if log is not None:
+            stop_log_files(log)
 
 
 if __name__ == "__main__":

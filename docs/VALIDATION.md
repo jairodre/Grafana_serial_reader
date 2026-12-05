@@ -62,6 +62,28 @@ generated files in `app/runtime/`; `.gitignore` added; scaffold helpers removed)
 - Not run here: real `docker compose` (path resolution checked against the
   Docker documentation), `dashboard.ps1`, and the packaging scripts.
 
+## 2026-12-04 update: reader log files and Docker log limits
+
+- Each reader writes everything it prints to `data/logs/<reader>_<UTC date>.log`
+  with a timestamp per line; `log_days` (default 30, `0` = off) and `log_max_mb`
+  (default 50 per day) under `defaults:` or per reader.
+- Docker logs are limited to 3 × 10 MB per container (`json-file`, `max-size`,
+  `max-file`) for InfluxDB, Grafana (`app/compose.yaml`), and every generated
+  reader service.
+- Tests: day change at UTC midnight opens a new file; files older than
+  `log_days` are deleted, other readers' files are kept; the daily cap writes one
+  limit line and resumes the next day; partial and `\r\n` lines are split
+  correctly; lines written after closing are ignored; `main()` puts the start-up
+  line and a `FATAL` error into the file and restores the console streams;
+  `log_days: 0` creates nothing; the manager passes the right arguments on the
+  host and in Docker (none for `log_days: 0`), rejects invalid values, and adds
+  the Docker log limits; `configure` does not write the default values.
+  98 Python and 4 shell tests pass.
+- Not yet checked on the Pi: the files in a running container and Docker
+  applying the log options (InfluxDB and Grafana are recreated once on the next
+  `start` because their logging settings changed; their data stays in the
+  volumes).
+
 ## 2026-12-04 update: guards and actions
 
 - New `app/reader/actions.py`: action types `netbooter`, `http`, `command`,

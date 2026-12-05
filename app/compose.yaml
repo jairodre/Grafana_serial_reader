@@ -1,10 +1,18 @@
 name: lab-dashboard
 
+# Docker keeps at most 3 log files of 10 MB per container (the default has no limit).
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   influxdb:
     image: ${INFLUX_IMAGE:-influxdb:2.9.1}
     container_name: lab-influxdb
     restart: unless-stopped
+    logging: *default-logging
     ports:
       - "127.0.0.1:8086:8086"
     environment:
@@ -29,6 +37,7 @@ services:
     image: ${GRAFANA_IMAGE:-grafana/grafana:12.4.0}
     container_name: lab-grafana
     restart: unless-stopped
+    logging: *default-logging
     ports:
       - "127.0.0.1:3000:3000"
     environment:

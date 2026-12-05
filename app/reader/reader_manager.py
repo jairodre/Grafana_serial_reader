@@ -38,6 +38,8 @@ class ReaderSpec:
     device_reset_seconds: float
     kind: str = "serial"  # "serial" or "pm1xx" (Thorlabs power meter over USB)
     has_guards: bool = False      # a sensor of this reader has guards: (needs .env, --project-root)
+    log_days: int = 30            # daily log files in data/logs kept this many days (0 = none)
+    log_max_mb: float = 50.0      # at most this much log text per reader and day
     uses_commands: bool = False   # one of its guards runs a command action (needs scripts/)
 
     @property
@@ -275,6 +277,25 @@ def validate_sensor_config(data: dict[str, Any], reader_name: str) -> None:
                 )
 
 
+def parse_log_days(value: Any, reader_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 3650:
+        raise ValueError(f"Reader '{reader_name}' log_days must be a whole number of days, 0 to 3650 "
+                         "(0 = no log files in data/logs)")
+    return value
+
+
+def parse_log_max_mb(value: Any, reader_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= 10000:
+        raise ValueError(f"Reader '{reader_name}' log_max_mb must be a number above 0 (MB per day)")
+    return float(value)
+
+
+def log_arguments(spec: "ReaderSpec", log_dir: str) -> list[str]:
+    if spec.log_days <= 0:
+        return []
+    return ["--log-dir", log_dir, "--log-days", str(spec.log_days), "--log-max-mb", f"{spec.log_max_mb:g}"]
+
+
 def load_specs(
     path: Path, project_root: Path, allow_none_enabled: bool = False
 ) -> list[ReaderSpec]:
@@ -328,6 +349,8 @@ def load_specs(
             ),
             device_reset_seconds=float(merged.get("device_reset_seconds", 2)),
             kind="pm1xx" if is_power_meter(merged) else "serial",
+            log_days=parse_log_days(merged.get("log_days", 30), str(name)),
+            log_max_mb=parse_log_max_mb(merged.get("log_max_mb", 50), str(name)),
             has_guards=bool(guards),
             uses_commands=any(a.type_name == "command" for g in guards for a in g.actions),
         )
@@ -433,6 +456,7 @@ def reader_arguments(
         "--csv-rotate-hours", str(spec.csv_rotate_hours),
         "--root-rotate-hours", str(spec.root_rotate_hours),
         "--device-reset-seconds", str(spec.device_reset_seconds),
+        *log_arguments(spec, str((project_root / "data" / "logs").resolve())),
     ]
     if stop_file is not None:
         arguments += ["--stop-file", str(stop_file)]
@@ -634,12 +658,14 @@ BUILTIN_DEFAULTS: dict[str, Any] = {
     "root_batch_size": 64,
     "device_reset_seconds": 2,
     "measurement": "arduino_data",
+    "log_days": 30,
+    "log_max_mb": 50,
 }
 # Order of reader settings when configure writes readers.yaml; sensors always last.
 READER_KEY_ORDER = (
     "enabled", "port", "baudrate", "output_basename", "setup", "dashboard", "measurement",
     "sample_line", "delimiter", "pm1xx", "outputs", "csv_rotate_hours", "root_rotate_hours",
-    "root_batch_size", "device_reset_seconds",
+    "root_batch_size", "device_reset_seconds", "log_days", "log_max_mb",
 )
 SERIAL_ONLY_KEYS = ("sample_line", "delimiter", "baudrate", "device_reset_seconds")
 
@@ -923,9 +949,13 @@ def compose_overlay(specs: list[ReaderSpec]) -> str:
                 "--csv-rotate-hours", str(spec.csv_rotate_hours),
                 "--root-rotate-hours", str(spec.root_rotate_hours),
                 "--device-reset-seconds", str(spec.device_reset_seconds),
+                *log_arguments(spec, "/app/data/logs"),
                 *(["--project-root", "/app"] if spec.has_guards else []),
             ],
             "depends_on": {"influxdb": {"condition": "service_healthy"}},
+            # Docker keeps at most 3 log files of 10 MB per reader (the default has no limit);
+            # the lasting record is data/logs/<reader>_<date>.log.
+            "logging": {"driver": "json-file", "options": {"max-size": "10m", "max-file": "3"}},
             "labels": {"lab-dashboard.reader": "true", "lab-dashboard.reader-name": spec.name},
         }
     return yaml.safe_dump({"services": services}, sort_keys=False)

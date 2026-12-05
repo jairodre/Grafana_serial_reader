@@ -12,6 +12,7 @@ defaults:
   delimiter: comma                 # [2] separator unless a reader sets its own
   baudrate: 115200
   outputs: [csv, root]             # [7] files saved for every reader
+  log_days: 30                     # [7] a log file per reader and day in data/logs, kept 30 days
   measurement: arduino_data
 
 dashboards:                        # [9] optional: arrange a dashboard's panels yourself

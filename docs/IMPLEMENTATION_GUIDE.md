@@ -1635,7 +1635,8 @@ For another physical port, create/enable another entry such as `scale:` or `opc4
 | Need a clean retry without losing measurements | Use `restartall`, not `wipedatabase` |
 | `validate` says "Not set in .env" | `./dashboard.sh secret NAME` for each name it lists |
 | A guard did not switch | `[GUARD]` lines in `logs`; `data/csv/<basename>_guard_events.csv`; `dry_run` still set; `selftest` for the action's login |
-| Old log lines are gone | Reader logs last until the next `stop`/`restartall`/`resetscripts` (Linux) or `start` (macOS/Windows); data, metadata, and guard events are kept in `data/` and InfluxDB |
+| Need log lines from before a restart | `data/logs/<reader>_<date>.log` (kept `log_days` days); `./dashboard.sh logs` only shows the current containers/run |
+| `data/logs` grows | Lower `log_days` or `log_max_mb`; a repeated `[IGNORED]` line usually means the fields or `delimiter` do not match the device |
 
 Useful commands:
 
@@ -1672,6 +1673,7 @@ Use this mapping:
 | Which readers run | `enabled: true/false` in `config/readers.yaml` |
 | CSV vs ROOT vs both | `outputs:` in `config/readers.yaml` |
 | File rotation intervals | `csv_rotate_hours` / `root_rotate_hours` in `config/readers.yaml` |
+| How long reader log files are kept | `log_days` / `log_max_mb` in `config/readers.yaml` |
 | Database retention | `.env`, then `./dashboard.sh retention` for an existing bucket |
 | Grafana username/password | `.env` before first initialization; change through Grafana or edit `.env` only before a new initialization |
 | InfluxDB username/password/token | `.env` before first initialization; preserve it with the database. `wipedatabase` keeps these values. |
@@ -1894,6 +1896,8 @@ services:
       - rtd
 ```
 
+Each generated service also gets `logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}` and, unless `log_days: 0`, `--log-dir /app/data/logs --log-days N --log-max-mb M` in its command; readers with guards get the `.env`/`scripts/` mounts and `--project-root /app` (section 24).
+
 `devices` passes a Linux character device into the container at the same path. This is why Linux/Raspberry Pi can containerize the serial reader. Docker Desktop on macOS/Windows runs Linux containers in a VM and does not provide this direct serial device path reliably, so those platforms run the same Python code on the host.
 
 `restart: unless-stopped` makes Docker restart a container after a crash or host reboot, except when you deliberately stopped it. It replaces the “keep this terminal or tmux pane open” role from the original scripts.
@@ -1996,6 +2000,31 @@ root_rotate_hours: 24
 
 Changing one does not conflict with the other. Files are created below `data/csv/` and `data/root/`; normal stop/restart closes the active sink and a later start opens a new file without overwriting the older one.
 
+### Log files and Docker log limits
+
+Each reader also writes everything it prints to
+`data/logs/<reader>_<YYYY-MM-DD>.log` (UTC date, a UTC timestamp on every line):
+
+```yaml
+log_days: 30      # keep this many days of files; 0 = no log files
+log_max_mb: 50    # per reader and day; then one "[LOG] daily limit" line and nothing more that day
+```
+
+`reader.py` does this with `DailyLog` and `TeeStream`: `sys.stdout` and
+`sys.stderr` are wrapped so each complete line goes to the console (Docker or
+the manager log, as before) and to the day's file. A new day opens a new file
+and deletes that reader's files older than `log_days`. A write error (disk full)
+is ignored so acquisition never stops because of a log. The manager passes
+`--log-dir` (`<project>/data/logs`, or `/app/data/logs` in Docker, inside the
+existing `../data` mount), `--log-days`, and `--log-max-mb`; with `log_days: 0`
+it passes none. `selftest` writes no log files.
+
+Docker's own logs are now bounded: InfluxDB and Grafana (`x-logging` in
+`app/compose.yaml`) and every generated reader service use the `json-file`
+driver with `max-size: 10m` and `max-file: 3`, so each container keeps at most
+about 30 MB. These logs still disappear when a container is replaced
+(`stop`, `restartall`, `resetscripts`); `data/logs` is the lasting record.
+
 ### What `sample_line` does
 
 `sample_line` is **not sent to the microcontroller and never used as live data**. It is a representative line used by `validate` and `selftest` to prove that the field count/types match the expected protocol. Keep it updated when you change the layout. Delete neither the actual hardware reader nor the live serial flow uses this value.
@@ -2056,7 +2085,8 @@ On Linux the same validated configuration is converted into `generated.linux.yam
 | `load_specs` | Merges `defaults` with each reader override and returns normalized enabled `ReaderSpec` records. |
 | `available_windows_serial_ports` | Uses pyserial enumeration for `COM` ports; Windows COM names are not filesystem paths. |
 | `validate_specs` | Checks uniqueness across readers (ports and basenames) and optionally verifies real port availability. |
-| `reader_arguments` | Builds the controlled argument list sent to one `reader.py` process. This is where YAML becomes `--serial`, `--baudrate`, `--outputs`, rotations, and other CLI values. |
+| `reader_arguments` | Builds the controlled argument list sent to one `reader.py` process. This is where YAML becomes `--serial`, `--baudrate`, `--outputs`, rotations, log-file settings, and other CLI values. |
+| `parse_log_days`, `parse_log_max_mb`, `log_arguments` | Check `log_days` (0–3650) and `log_max_mb` (> 0) and build the reader's log arguments for the host or Docker. |
 | `reader_program` | Chooses packaged reader executable when available or the current Python interpreter/source file otherwise. |
 | `configure` | Interactive editor for enabling readers and selecting port, baud, outputs, and rotation; it writes the one `readers.yaml`. |
 | `compose_overlay` | Serializes one Linux Compose service per enabled reader, including device mapping, mounts, labels, environment, dependencies, and command arguments. |
@@ -2145,8 +2175,9 @@ This version does not replay old database writes from CSV/ROOT automatically. Th
 | `run_power_meter_reader` | Connects to the meter, opens the outputs with its metadata, polls the fields at `sample_rate_hz`, and reconnects after USB errors. |
 | `pm1xx.py` | Meter discovery and selection (`auto`, serial, VISA resource), wavelength/bandwidth setup with read-back, `MEAS:POW?`/`MEAS:TEMP?`, and `SimulatedResourceManager` for tests. |
 | `self_test` | Parses the configured sample (or, for a power meter, reads a simulated PM103) and creates temporary selected-format files without serial/Influx access. |
-| `build_parser` | Declares every reader command-line argument and default (including `--simulate-meter`). |
-| `main` | Installs signal handlers, chooses self-test/live mode, reports fatal errors, and returns exit status. |
+| `build_parser` | Declares every reader command-line argument and default (including `--simulate-meter`, `--project-root`, `--log-dir`, `--log-days`, `--log-max-mb`). |
+| `DailyLog`, `TeeStream`, `start_log_files`, `stop_log_files` | The per-reader daily log file in `data/logs`: rotation by UTC date, deletion after `log_days`, daily `log_max_mb` cap, and console streams restored on exit. |
+| `main` | Installs signal handlers, chooses self-test/live mode, starts the log file for live mode, reports fatal errors (also into the log file), and returns exit status. |
 
 ### `actions.py`: guards and actions
 
@@ -2435,6 +2466,7 @@ change. A new Python dependency goes in `app/reader/requirements.txt`.
 | `app/runtime/logs/` | Manager/readers console logs on host systems (emptied at each `start`) | Inspect only |
 | `scripts/` | Your programs for guard actions of `type: command`; mounted read-only into reader containers that use them | Yes, your own scripts |
 | `data/csv/<basename>_guard_events.csv` | One row per guard event (trip, on again, normal, error) | Data only |
+| `data/logs/<reader>_<date>.log` | Everything each reader printed that day, with UTC times; kept `log_days` days | Read; delete freely |
 | `app/grafana/provisioning/` | Datasource and dashboard-provider definitions | Rarely |
 | `app/grafana/dashboards/` | Dashboard JSON generated from `readers.yaml` (generated files are ignored by git) | Do not edit; use Grafana **Save as** or add another JSON file |
 | `app/reader/Dockerfile` | Repeatable Linux/RPi reader image | Only dependency/runtime changes |
@@ -2829,11 +2861,13 @@ safe basenames, explicit retention, and guarded destructive operations.
   network, or the reader stops, nothing trips. Hardware protection stays the
   safety layer. The netBooter `$A5` answer format follows Synaccess
   documentation and must be confirmed with `selftest` on the real device.
-- Reader console logs are not archived: on Linux they belong to the reader
-  containers, which `stop`/`restartall`/`resetscripts` replace, and Docker's
-  default log driver has no size limit; on macOS/Windows the manager log is
-  emptied at each `start`. Guard events, power-meter metadata, and data files
-  are the permanent record.
+- The console logs (`./dashboard.sh logs`) are not an archive: on Linux they
+  belong to the reader containers, which `stop`/`restartall`/`resetscripts`
+  replace (each container keeps at most 3 × 10 MB), and on macOS/Windows the
+  manager log is emptied at each `start`. The lasting record is
+  `data/logs/<reader>_<date>.log` (`log_days`, `log_max_mb`), together with the
+  guard events, power-meter metadata, and data files. The manager's own lines
+  on macOS/Windows (start/restart of readers) are not copied to `data/logs`.
 - CSV flushes every valid row for recoverability. Very high-rate/kHz acquisition
   requires target benchmarking and may need deliberate buffering/binary input.
 

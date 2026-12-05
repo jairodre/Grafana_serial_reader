@@ -124,7 +124,7 @@ There are two live configuration files:
 | File | Purpose |
 |---|---|
 | `.env` | Generated image tags, Influx/Grafana credentials, org, default bucket, token, and retention; plus the passwords and URLs of guard actions, added with `./dashboard.sh secret NAME` |
-| `config/readers.yaml` | Reader enablement, port, baud, delimiter, power-meter settings (`pm1xx`), output mode, rotations, sample line, sensors, graph titles, dashboard names, fields, units, `plot`/`skip`, optional numeric types, dashboard layouts (`dashboards:`), and guards with their actions (`actions:`, `guards:`) |
+| `config/readers.yaml` | Reader enablement, port, baud, delimiter, power-meter settings (`pm1xx`), output mode, rotations, sample line, sensors, graph titles, dashboard names, fields, units, `plot`/`skip`, optional numeric types, log-file settings (`log_days`, `log_max_mb`), dashboard layouts (`dashboards:`), and guards with their actions (`actions:`, `guards:`) |
 
 Do not edit generated `app/runtime/generated.linux.yaml`; it is recreated from
 `config/readers.yaml`.
@@ -147,6 +147,7 @@ defaults:
   delimiter: comma                 # [2] separator unless a reader sets its own
   baudrate: 115200
   outputs: [csv, root]             # [7] files saved for every reader
+  log_days: 30                     # [7] a log file per reader and day in data/logs, kept 30 days
   measurement: arduino_data
 
 dashboards:                        # [9] optional: arrange a dashboard's panels yourself
@@ -262,7 +263,10 @@ Dashboards → Serial Sensors
   `power` and `temperature`, plus `data/csv/laser_power_<time>_metadata.csv` with
   the meter and its settings `[8]`;
 - `data/csv/current_data_guard_events.csv`: one line each time the L2 Total
-  guard trips or is back to normal `[10]`.
+  guard trips or is back to normal `[10]`;
+- `data/logs/currentsensor_<date>.log`, `scale_<date>.log`, and
+  `laser_power_<date>.log`: everything each reader printed that day, with a
+  time on every line `[7]`.
 
 ### [1] Readers: one per device
 
@@ -322,6 +326,17 @@ the panels yourself, see [Arranging a dashboard](#arranging-a-dashboard-dashboar
 for Grafana is always written). `output_basename` is the file-name prefix in
 `data/csv/` and `data/root/`; `csv_rotate_hours` / `root_rotate_hours` start a new
 file after that many hours (`0` = never).
+
+Everything a reader prints (start-up details, `[IGNORED]` lines, serial or meter
+errors, `[GUARD]` lines) is also kept in `data/logs/<reader>_<YYYY-MM-DD>.log`,
+one file per reader and day (UTC), with the time on every line:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `log_days` | `30` | days of log files to keep; older ones are deleted. `0` = no log files |
+| `log_max_mb` | `50` | at most this much per reader and day; after that the file notes the limit and the rest of the day is only in `./dashboard.sh logs` (protects the SD card from a device that floods errors) |
+
+Both can be set under `defaults:` or per reader.
 
 ### [8] Thorlabs power meters: `pm1xx`
 
@@ -762,7 +777,7 @@ passwords are not set this way: `init` creates them.
 
 ### A guard did not switch anything
 
-Look for `[GUARD]` lines in `./dashboard.sh logs` and in
+Look for `[GUARD]` lines in `./dashboard.sh logs` (or `data/logs/`) and in
 `data/csv/<output_basename>_guard_events.csv`. Then check: is `dry_run: true`
 still set (it only logs "WOULD switch")? Did every reading stay past the limit
 for the whole `for_seconds` (one normal reading restarts the count)? Is the limit
@@ -772,17 +787,17 @@ normal, unless the outlet is switched on again while the value is still high.
 
 ### Where are the logs saved?
 
-The reader logs are for watching the system live, not an archive:
-
-| Computer | Where | Kept until |
+| What | Where | Kept |
 |---|---|---|
-| Raspberry Pi / Linux | Docker's log of each reader container (`./dashboard.sh logs`) | `stop`, `restartall`, or `resetscripts` (they replace the containers) |
-| Mac / Windows | `app/runtime/logs/reader-manager.log` | the next `start` |
+| Each reader's output, with times | `data/logs/<reader>_<YYYY-MM-DD>.log` | `log_days` days (default 30), at most `log_max_mb` per day (default 50 MB) |
+| The live view (`./dashboard.sh logs`), Raspberry Pi / Linux | Docker's log of each reader container | until `stop`, `restartall`, or `resetscripts`; at most 3 × 10 MB per container |
+| The live view, Mac / Windows | `app/runtime/logs/reader-manager.log` | until the next `start` |
+| InfluxDB and Grafana (`./dashboard.sh alllogs`) | Docker's log of their containers | at most 3 × 10 MB each |
 
-What is kept permanently is in `data/` and InfluxDB: the CSV/ROOT files, the
-power meters' `_metadata.csv` files (including reconnections), and every guard
-event in `data/csv/<output_basename>_guard_events.csv` and the dashboards'
-"Guard events" markers.
+So after a restart, look in `data/logs/` for what happened before it, for
+example `grep IGNORED data/logs/ch552_2026-12-04.log`. Guard events and
+power-meter metadata are also kept in their own files in `data/csv/`, and the
+data itself in CSV/ROOT and InfluxDB.
 
 ### Short spikes disappear when I zoom out
 
@@ -803,7 +818,7 @@ Linux/Raspberry Pi/macOS commands use `./dashboard.sh`; Windows uses
 | `restartall` | Normal full restart; preserves database/dashboard/local files |
 | `resetscripts` | Refresh the dashboards; rebuild/restart readers only |
 | `status` | Show service and reader status |
-| `logs` | Follow reader logs |
+| `logs` | Follow reader logs live (the same lines are kept in `data/logs/`) |
 | `alllogs` | Follow reader, InfluxDB, and Grafana logs |
 | `credentials` | Show URLs/logins, token location, and which action secrets are set |
 | `secret NAME` | Store a password or URL for a guard action in `.env` (asked without showing it) |
@@ -843,9 +858,10 @@ lab-dashboard/
 │
 ├── scripts/                 YOURS  programs for guard actions of type: command
 │
-├── data/                    OUTPUT your CSV and ROOT files
+├── data/                    OUTPUT your CSV and ROOT files, and the readers' log files
 │   ├── csv/
-│   └── root/
+│   ├── root/
+│   └── logs/                     <reader>_<date>.log, one per reader and day
 │
 ├── docs/                    READ   this guide + validation record
 │
@@ -886,8 +902,8 @@ existing installation to the new layout”.
 7. If you use guards: `credentials` shows every action secret as set, `selftest`
    reports each action OK, a test with `dry_run: true` showed the expected
    "WOULD switch" line, and `dry_run` has been removed.
-8. Reader logs are not kept across restarts; the guard events and metadata in
-   `data/` are. Note anything you need from `logs` before `resetscripts`.
+8. Check that `data/logs/` gets one file per reader, and include it in the disk
+   monitoring above (`log_days` and `log_max_mb` bound its size).
 
 See [VALIDATION.md](docs/VALIDATION.md) for what was tested in the delivery
 environment and which checks still require a target machine and real hardware.

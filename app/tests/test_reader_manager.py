@@ -698,6 +698,58 @@ class ReaderManagerTests(unittest.TestCase):
         self.assertEqual(yaml.safe_load(text), config)
         self.assertIn("actions:\n  rack_outlet5_off:\n    type: netbooter\n", text)
 
+    # ---- logs ---------------------------------------------------------------
+
+    def test_log_settings_reach_the_readers(self) -> None:
+        config = {
+            "defaults": {"log_days": 14},
+            "readers": {
+                "a": reader("/dev/ttyACM0"),
+                "b": {**reader("/dev/ttyACM1"), "log_days": 0},
+                "c": {**reader("/dev/ttyACM2"), "log_max_mb": 5},
+            },
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "readers.yaml"
+            path.write_text(yaml.safe_dump(config, sort_keys=False))
+            specs = {spec.name: spec for spec in manager.load_specs(path, root)}
+            self.assertEqual([(s.log_days, s.log_max_mb) for s in specs.values()],
+                             [(14, 50.0), (0, 50.0), (14, 5.0)])
+            args = manager.reader_arguments(specs["c"], root)
+            index = args.index("--log-dir")
+            self.assertEqual(args[index:index + 6], ["--log-dir", str((root / "data" / "logs").resolve()),
+                                                     "--log-days", "14", "--log-max-mb", "5"])
+            self.assertNotIn("--log-dir", manager.reader_arguments(specs["b"], root))
+            services = yaml.safe_load(manager.compose_overlay(list(specs.values())))["services"]
+            command = services["serial-reader-a"]["command"]
+            self.assertEqual(command[command.index("--log-dir") + 1], "/app/data/logs")
+            for service in services.values():
+                self.assertEqual(service["logging"],
+                                 {"driver": "json-file", "options": {"max-size": "10m", "max-file": "3"}})
+            for bad, message in ((-1, "log_days must be a whole number"), (2.5, "log_days must be a whole number")):
+                config["readers"]["a"]["log_days"] = bad
+                path.write_text(yaml.safe_dump(config, sort_keys=False))
+                with self.assertRaisesRegex(ValueError, message):
+                    manager.load_specs(path, root)
+            config["readers"]["a"]["log_days"] = 3
+            config["readers"]["a"]["log_max_mb"] = 0
+            path.write_text(yaml.safe_dump(config, sort_keys=False))
+            with self.assertRaisesRegex(ValueError, "log_max_mb must be a number above 0"):
+                manager.load_specs(path, root)
+
+    def test_database_and_grafana_logs_are_limited(self) -> None:
+        compose = yaml.safe_load((ROOT / "app" / "compose.yaml").read_text())
+        for name in ("influxdb", "grafana"):
+            self.assertEqual(compose["services"][name]["logging"],
+                             {"driver": "json-file", "options": {"max-size": "10m", "max-file": "3"}})
+
+    def test_configure_does_not_write_default_log_settings(self) -> None:
+        raw = {"enabled": True, "port": "/dev/ttyACM0", "log_days": 30, "log_max_mb": 50, "sensors": {}}
+        manager.drop_default_values(raw, {})
+        self.assertNotIn("log_days", raw)
+        self.assertNotIn("log_max_mb", raw)
+
     def test_graph_query_uses_pushdown_filters(self) -> None:
         reader = {"measurement": "arduino_data", "setup": "ch552"}
         one = {"sensors": [("L2", ["U1", "U2", "U3"])]}

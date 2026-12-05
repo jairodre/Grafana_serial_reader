@@ -286,6 +286,100 @@ class FakeInflux:
         pass
 
 
+class LogFileTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.temp.name) / "logs"
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def at(self, text: str) -> object:
+        from unittest.mock import patch
+
+        moment = datetime.fromisoformat(text).replace(tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):  # type: ignore[override]
+                return moment
+
+        return patch.object(reader, "datetime", Clock)
+
+    def test_daily_files_timestamps_and_cleanup(self) -> None:
+        self.dir.mkdir()
+        for day in ("2026-11-01", "2026-11-04", "2026-11-05"):
+            (self.dir / f"ch552_{day}.log").write_text("old\n")
+        (self.dir / "other_2026-11-01.log").write_text("another reader\n")
+        log = reader.DailyLog(self.dir, "ch552", keep_days=30, max_bytes=10_000)
+        with self.at("2026-12-04T23:59:58.123"):
+            log.write_line("first")
+        with self.at("2026-12-05T00:00:01"):
+            log.write_line("second")
+        log.close()
+        log.write_line("after close is ignored")
+        names = sorted(p.name for p in self.dir.iterdir())
+        # kept: the last 30 days (2026-11-06 .. 2026-12-05) and other readers' files
+        self.assertEqual(names, ["ch552_2026-12-04.log", "ch552_2026-12-05.log", "other_2026-11-01.log"])
+        self.assertEqual((self.dir / "ch552_2026-12-04.log").read_text(),
+                         "2026-12-04T23:59:58.123Z first\n")
+        self.assertEqual((self.dir / "ch552_2026-12-05.log").read_text(),
+                         "2026-12-05T00:00:01.000Z second\n")
+
+    def test_daily_size_cap(self) -> None:
+        log = reader.DailyLog(self.dir, "noisy", keep_days=2, max_bytes=120)
+        with self.at("2026-12-04T10:00:00"):
+            for number in range(10):
+                log.write_line(f"[IGNORED] line {number}")
+        text = (self.dir / "noisy_2026-12-04.log").read_text()
+        self.assertIn("[LOG] daily limit of 0.00012 MB reached", text)
+        self.assertNotIn("line 9", text)
+        with self.at("2026-12-05T00:00:00"):
+            log.write_line("next day")
+        self.assertIn("next day", (self.dir / "noisy_2026-12-05.log").read_text())
+        log.close()
+
+    def test_tee_splits_lines(self) -> None:
+        import io
+
+        console = io.StringIO()
+        log = reader.DailyLog(self.dir, "r", keep_days=1, max_bytes=10_000)
+        tee = reader.TeeStream(console, log)
+        with self.at("2026-12-04T10:00:00"):
+            tee.write("one\ntw")
+            tee.write("o\r\nthree")
+            tee.flush()
+        log.close()
+        self.assertEqual(console.getvalue(), "one\ntwo\r\nthree")
+        self.assertEqual((self.dir / "r_2026-12-04.log").read_text().splitlines(),
+                         ["2026-12-04T10:00:00.000Z one", "2026-12-04T10:00:00.000Z two"])
+
+    def test_main_logs_to_file_including_fatal_errors(self) -> None:
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+
+        config = Path(self.temp.name) / "readers.yaml"
+        config.write_text("readers:\n  laser:\n    enabled: true\n    pm1xx: {}\n")
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = reader.main(["--config", str(config), "--reader", "laser", "--serial", "auto",
+                                "--data-dir", self.temp.name, "--log-dir", str(self.dir), "--log-days", "7"])
+            self.assertIs(sys.stdout, out)          # console streams are restored
+            self.assertIs(sys.stderr, err)
+        self.assertEqual(code, 1)                    # no InfluxDB settings in this test
+        files = list(self.dir.glob("laser_*.log"))
+        self.assertEqual(len(files), 1)
+        text = files[0].read_text()
+        self.assertIn("Log files:", text)
+        self.assertIn("FATAL: ", text)
+        self.assertIn("FATAL: ", err.getvalue())
+
+    def test_no_log_files_when_disabled(self) -> None:
+        args = reader.build_parser().parse_args(["--serial", "x", "--log-dir", str(self.dir), "--log-days", "0"])
+        self.assertIsNone(reader.start_log_files(args))
+        self.assertFalse(self.dir.exists())
+
+
 class PowerMeterReaderTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()

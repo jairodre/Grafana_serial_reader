@@ -12,6 +12,8 @@ defaults:
   csv_rotate_hours: 24
   root_rotate_hours: 24
   device_reset_seconds: 2
+  log_days: 30       # data/logs/<reader>_<date>.log kept this many days (0 = no log files)
+  log_max_mb: 50     # at most this much log text per reader and day
 
 # Every field is one value of the serial line, in order (across all sensors):
 #   - {name: T_C, unit: C}                 saved to CSV/ROOT and sent to Grafana
