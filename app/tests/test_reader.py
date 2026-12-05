@@ -380,6 +380,132 @@ class LogFileTests(unittest.TestCase):
         self.assertFalse(self.dir.exists())
 
 
+class TimezoneTests(unittest.TestCase):
+    WINTER = datetime(2026, 12, 5, 3, 50, 1, tzinfo=timezone.utc)    # 20:50:01 MST on Dec 4
+    SUMMER = datetime(2026, 7, 5, 3, 50, 1, tzinfo=timezone.utc)     # 21:50:01 MDT on Jul 4
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.temp.name)
+        reader.set_display_timezone("America/Denver")
+
+    def tearDown(self) -> None:
+        reader.set_display_timezone(None)
+        self.temp.cleanup()
+
+    def test_local_times_with_daylight_saving(self) -> None:
+        self.assertEqual(reader.local_time(self.WINTER).isoformat(), "2026-12-04T20:50:01-07:00")
+        self.assertEqual(reader.local_time(self.SUMMER).isoformat(), "2026-07-04T21:50:01-06:00")
+        self.assertEqual(reader.file_stamp(self.WINTER), "20261204T205001_000000MST")
+        self.assertEqual(reader.file_stamp(self.SUMMER), "20260704T215001_000000MDT")
+        reader.set_display_timezone(None)
+        self.assertEqual(reader.file_stamp(self.WINTER), "20261205T035001_000000Z")
+        with self.assertRaisesRegex(ValueError, "Unknown timezone 'Mountain'"):
+            reader.set_display_timezone("Mountain")
+
+    def test_csv_gets_a_local_time_column(self) -> None:
+        channel = reader.Channel("S", "v", "", "float")
+        sink = reader.CsvSink(self.dir, "data", [channel], session_stamp="x")
+        sink.write(self.WINTER, [1.5])
+        sink.close()
+        rows = (self.dir / "data_x.csv").read_text().splitlines()
+        self.assertEqual(rows, ["timestamp_utc,timestamp_ns,timestamp_local,S.v",
+                                "2026-12-05T03:50:01+00:00,1796442601000000000,2026-12-04T20:50:01-07:00,1.5"])
+
+    def test_metadata_and_log_files_use_local_dates(self) -> None:
+        from unittest.mock import patch
+
+        data = self.dir / "data.csv"
+        data.write_text("")
+        meta = reader.write_metadata_file(data, {"k": "v"}).read_text()
+        self.assertIn("file_started_local,", meta)
+        self.assertIn("timezone,America/Denver", meta)
+
+        log = reader.DailyLog(self.dir / "logs", "ch552", keep_days=5, max_bytes=10_000)
+        for moment, line in ((datetime(2026, 12, 5, 6, 59, 59, tzinfo=timezone.utc), "before local midnight"),
+                             (datetime(2026, 12, 5, 7, 0, 0, tzinfo=timezone.utc), "after local midnight")):
+            class Clock(datetime):
+                @classmethod
+                def now(cls, tz=None):  # type: ignore[override]
+                    return moment
+
+            with patch.object(reader, "datetime", Clock):
+                log.write_line(line)
+        log.close()
+        self.assertEqual((self.dir / "logs" / "ch552_2026-12-04.log").read_text(),
+                         "2026-12-04T23:59:59.000-07:00 before local midnight\n")
+        self.assertEqual((self.dir / "logs" / "ch552_2026-12-05.log").read_text(),
+                         "2026-12-05T00:00:00.000-07:00 after local midnight\n")
+
+    def test_guard_events_get_local_time_and_keep_old_columns(self) -> None:
+        import io
+        import time
+        from contextlib import redirect_stdout
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from test_actions import FakeDevices
+
+        devices = FakeDevices()
+        self.addCleanup(devices.close)
+        config = self.dir / "readers.yaml"
+        config.write_text(
+            "actions:\n"
+            f"  warn: {{type: notify, url: 'http://127.0.0.1:{devices.port}/hook', message: '{{time}} {{value}}'}}\n"
+            "readers:\n  a:\n    enabled: true\n    port: /dev/x\n    sensors:\n"
+            "      S:\n        enabled: true\n        fields: [{name: v}]\n"
+            "        guards: [{above: 1, do: [warn]}]\n")
+        args = reader.build_parser().parse_args(["--config", str(config), "--reader", "a", "--file", "a",
+                                                 "--data-dir", str(self.dir / "data"),
+                                                 "--project-root", str(self.dir)])
+        channels = [reader.Channel("S", "v", "", "float")]
+        events = self.dir / "data" / "csv" / "a_guard_events.csv"
+
+        def trip_once() -> None:
+            with redirect_stdout(io.StringIO()):
+                runner = reader.start_guards(args, channels, None)
+                runner.update([2.0])
+                deadline = time.monotonic() + 5
+                while (not runner._jobs.empty() or runner.states[0].busy) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                runner.close()
+
+        trip_once()
+        header, row = events.read_text().splitlines()[:2]
+        self.assertEqual(header, "time_utc,time_local,guard,event,value,unit,text")
+        self.assertRegex(row.split(",")[1], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+-0[67]:00$")
+        self.assertRegex(devices.texts()[0], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} M[SD]T 2$")
+        status = (self.dir / "data" / "logs" / "a_guards.json").read_text()
+        self.assertRegex(status, r'"since": "\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} M[SD]T"')
+
+        events.write_text("time_utc,guard,event,value,unit,text\n")     # a file from before timezone:
+        trip_once()
+        self.assertEqual(len(events.read_text().splitlines()[1].split(",")), 6)
+
+    def test_timezone_comes_from_the_reader_configuration(self) -> None:
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+
+        config = self.dir / "readers.yaml"
+        config.write_text("defaults:\n  timezone: America/Denver\nreaders:\n  a:\n    enabled: true\n"
+                          "    port: /dev/x\n    sensors:\n      S: {enabled: true, fields: [{name: v}]}\n"
+                          "  b:\n    enabled: true\n    timezone: UTC\n    port: /dev/y\n"
+                          "    sensors:\n      S: {enabled: true, fields: [{name: v}]}\n")
+        reader.set_display_timezone(None)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            reader.apply_timezone(reader.build_parser().parse_args(["--config", str(config), "--reader", "a"]))
+        self.assertEqual(reader.DISPLAY_TZ_NAME, "America/Denver")
+        self.assertIn("Time zone:   America/Denver", out.getvalue())
+        with redirect_stdout(io.StringIO()):
+            reader.apply_timezone(reader.build_parser().parse_args(["--config", str(config), "--reader", "b"]))
+        self.assertEqual(reader.DISPLAY_TZ_NAME, "UTC")
+        config.write_text(config.read_text().replace("America/Denver", "Mountain"))
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            self.assertEqual(reader.main(["--config", str(config), "--reader", "a", "--serial", "/dev/x"]), 1)
+        self.assertIn("FATAL: Unknown timezone 'Mountain'", err.getvalue())
+
+
 class PowerMeterReaderTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -472,7 +598,7 @@ class PowerMeterReaderTests(unittest.TestCase):
         self.assertRegex(devices.texts()[0], r"^PM103.power above 400 mW for 0 s \(now 4\d\d|5\d\d")
         self.assertIn("rack: outlet 5 OFF (confirmed)", devices.texts()[0])
         events = (self.dir / "data" / "csv" / "laser_guard_events.csv").read_text().splitlines()
-        self.assertEqual(events[0], "time_utc,guard,event,value,unit,text")
+        self.assertEqual(events[0], "time_utc,guard,event,value,unit,text")    # no timezone: UTC only
         self.assertIn(",PM103.power above 400,trip,", events[1])
         self.assertEqual(influx.events[0][:2], ("PM103.power above 400", "trip"))
         self.assertIn("[GUARD] PM103.power above 400 mW", log)

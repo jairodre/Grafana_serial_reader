@@ -1675,6 +1675,7 @@ Use this mapping:
 | CSV vs ROOT vs both | `outputs:` in `config/readers.yaml` |
 | File rotation intervals | `csv_rotate_hours` / `root_rotate_hours` in `config/readers.yaml` |
 | How long reader log files are kept | `log_days` / `log_max_mb` in `config/readers.yaml` |
+| Dates in local time instead of UTC | `timezone: America/Denver` in `config/readers.yaml` |
 | Database retention | `.env`, then `./dashboard.sh retention` for an existing bucket |
 | Grafana username/password | `.env` before first initialization; change through Grafana or edit `.env` only before a new initialization |
 | InfluxDB username/password/token | `.env` before first initialization; preserve it with the database. `wipedatabase` keeps these values. |
@@ -2001,10 +2002,41 @@ root_rotate_hours: 24
 
 Changing one does not conflict with the other. Files are created below `data/csv/` and `data/root/`; normal stop/restart closes the active sink and a later start opens a new file without overwriting the older one.
 
+### Time zone of dates: `timezone`
+
+```yaml
+timezone: America/Denver   # under defaults: or one reader; left out = UTC
+```
+
+Each reader reads `timezone` from its own configuration at start
+(`reader.apply_timezone`), so `selftest` and live acquisition behave the same;
+`validate` rejects unknown names (`check_timezone`). It sets the module-level
+`DISPLAY_TZ` used by `local_time()` and `file_stamp()`:
+
+- data file names: `<basename>_20261204T205001_123456MST.csv` instead of
+  `..._20261205T035001_123456Z.csv` (the abbreviation keeps the two 01:xx hours of
+  the November change apart);
+- CSV: a `timestamp_local` column (ISO 8601 with offset) after `timestamp_utc`
+  and `timestamp_ns`, which are unchanged; ROOT files and InfluxDB keep
+  `timestamp_ns` only;
+- `_metadata.csv`: `file_started_local`, `timezone`, `meter_connected_local`,
+  `reconnected_local` in addition to the UTC keys;
+- `data/logs`: file date and line times in local time (new file at local
+  midnight), console status lines too;
+- guard events file: a `time_local` column for new files (an existing file keeps
+  its columns); guard status, `./dashboard.sh guards`, and `{time}` in messages
+  use `2026-12-04 20:50:01 MST` (`actions.time_text`); the status file also has
+  `updated_epoch`, which `guards` uses to detect a stale reader.
+
+Python's `zoneinfo` provides the rules (daylight saving included); the `tzdata`
+package in `requirements.txt` supplies them in the slim Docker image and the
+PyInstaller programs (`--collect-data tzdata`). Grafana is unaffected: it
+always shows times in the browser's time zone.
+
 ### Log files and Docker log limits
 
 Each reader also writes everything it prints to
-`data/logs/<reader>_<YYYY-MM-DD>.log` (UTC date, a UTC timestamp on every line):
+`data/logs/<reader>_<YYYY-MM-DD>.log` (date and line times in `timezone`, else UTC):
 
 ```yaml
 log_days: 30      # keep this many days of files; 0 = no log files
@@ -2178,6 +2210,7 @@ This version does not replay old database writes from CSV/ROOT automatically. Th
 | `pm1xx.py` | Meter discovery and selection (`auto`, serial, VISA resource), wavelength/bandwidth setup with read-back, `MEAS:POW?`/`MEAS:TEMP?`, and `SimulatedResourceManager` for tests. |
 | `self_test` | Parses the configured sample (or, for a power meter, reads a simulated PM103) and creates temporary selected-format files without serial/Influx access. |
 | `build_parser` | Declares every reader command-line argument and default (including `--simulate-meter`, `--project-root`, `--log-dir`, `--log-days`, `--log-max-mb`). |
+| `apply_timezone`, `set_display_timezone`, `local_time`, `file_stamp` | The reader's `timezone`: local times for file names, `timestamp_local`, metadata, logs, and guard events. |
 | `DailyLog`, `TeeStream`, `start_log_files`, `stop_log_files` | The per-reader daily log file in `data/logs`: rotation by UTC date, deletion after `log_days`, daily `log_max_mb` cap, and console streams restored on exit. |
 | `main` | Installs signal handlers, chooses self-test/live mode, starts the log file for live mode, reports fatal errors (also into the log file), and returns exit status. |
 
@@ -2768,6 +2801,7 @@ COPY reader.py reader_manager.py pm1xx.py actions.py ./
 | `influxdb-client` | Writes measurements to InfluxDB 2.x |
 | `PyYAML` | Reads `readers.yaml` |
 | `numpy` | Numeric arrays/types for ROOT output |
+| `tzdata` | Time zone rules for the `timezone:` setting (daylight saving), where the system has none |
 | `uproot` | Writes ROOT TTrees without a full ROOT installation |
 | `pyvisa`, `pyvisa-py` | Talk to Thorlabs power meters over USB (VISA/USBTMC) |
 | `pyusb`, `libusb-package` | USB access for pyvisa-py, with libusb included (nothing to install on the host) |

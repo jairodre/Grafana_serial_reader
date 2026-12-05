@@ -124,7 +124,7 @@ There are two live configuration files:
 | File | Purpose |
 |---|---|
 | `.env` | Generated image tags, Influx/Grafana credentials, org, default bucket, token, and retention; plus the passwords and URLs of guard actions, added with `./dashboard.sh secret NAME` |
-| `config/readers.yaml` | Reader enablement, port, baud, delimiter, power-meter settings (`pm1xx`), output mode, rotations, sample line, sensors, graph titles, dashboard names, fields, units, `plot`/`skip`, optional numeric types, log-file settings (`log_days`, `log_max_mb`), dashboard layouts (`dashboards:`), and guards with their actions (`actions:`, `guards:`) |
+| `config/readers.yaml` | Reader enablement, port, baud, delimiter, power-meter settings (`pm1xx`), output mode, rotations, sample line, sensors, graph titles, dashboard names, fields, units, `plot`/`skip`, optional numeric types, log-file settings (`log_days`, `log_max_mb`), the time zone of dates (`timezone`), dashboard layouts (`dashboards:`), and guards with their actions (`actions:`, `guards:`) |
 
 Do not edit generated `app/runtime/generated.linux.yaml`; it is recreated from
 `config/readers.yaml`.
@@ -148,6 +148,7 @@ defaults:
   baudrate: 115200
   outputs: [csv, root]             # [7] files saved for every reader
   log_days: 30                     # [7] a log file per reader and day in data/logs, kept 30 days
+  timezone: America/Denver         # [7] dates in file names, CSV, and logs in Mountain time
   measurement: arduino_data
 
 dashboards:                        # [9] optional: arrange a dashboard's panels yourself
@@ -327,16 +328,34 @@ for Grafana is always written). `output_basename` is the file-name prefix in
 `data/csv/` and `data/root/`; `csv_rotate_hours` / `root_rotate_hours` start a new
 file after that many hours (`0` = never).
 
+**Time zone.** By default every date people read is UTC. With
+`timezone: America/Denver` (Mountain time; any name such as `America/Chicago`,
+`America/New_York`, `Europe/Berlin` works) under `defaults:` or on one reader,
+those dates are in that time zone, with daylight saving handled automatically:
+
+| Where | Without `timezone` | With `timezone: America/Denver` |
+|---|---|---|
+| File names | `current_data_20261205T035001_123456Z.csv` | `current_data_20261204T205001_123456MST.csv` |
+| CSV columns | `timestamp_utc`, `timestamp_ns`, values | also `timestamp_local`, e.g. `2026-12-04T20:50:01.123-07:00` |
+| `data/logs` file dates and line times | UTC, new file at UTC midnight | Mountain time, new file at local midnight |
+| Guard events, `./dashboard.sh guards`, messages' `{time}`, power-meter metadata | UTC | Mountain time (`MST`/`MDT`), plus UTC where it was already written |
+
+`timestamp_utc` and `timestamp_ns` stay in every CSV, and ROOT files and
+InfluxDB keep the time zone-free `timestamp_ns`, so data from before and after
+the change line up. Every local time carries its offset (`-07:00` in winter,
+`-06:00` in summer), so the hour that repeats when clocks go back in November is
+never ambiguous. Grafana already shows times in your browser's time zone.
+
 Everything a reader prints (start-up details, `[IGNORED]` lines, serial or meter
 errors, `[GUARD]` lines) is also kept in `data/logs/<reader>_<YYYY-MM-DD>.log`,
-one file per reader and day (UTC), with the time on every line:
+one file per reader and day (in `timezone`, else UTC), with the time on every line:
 
 | Setting | Default | Meaning |
 |---|---|---|
 | `log_days` | `30` | days of log files to keep; older ones are deleted. `0` = no log files |
 | `log_max_mb` | `50` | at most this much per reader and day; after that the file notes the limit and the rest of the day is only in `./dashboard.sh logs` (protects the SD card from a device that floods errors) |
 
-Both can be set under `defaults:` or per reader.
+`timezone`, `log_days`, and `log_max_mb` can be set under `defaults:` or per reader.
 
 ### [8] Thorlabs power meters: `pm1xx`
 
@@ -559,13 +578,13 @@ outlet state (read-only; nothing is switched) and shows every guard:
 Actions (read now; nothing is switched):
   rack_outlet5_off     netBooter 192.168.1.100      outlet 5: OFF
 Guards:
-  ch552    L2_Total.Total above 4           TRIPPED since 2026-12-04 21:32:05 UTC, now 4.21  [dry run]
-                                            last event: trip at 2026-12-04 21:32:05 UTC; does rack_outlet5_off
-  l3power  L3_Power.power above 1.5 W       armed since 2026-12-04 16:10:44 UTC, now 1.21 W
+  ch552    L2_Total.Total above 4           TRIPPED since 2026-12-04 14:32:05 MST, now 4.21  [dry run]
+                                            last event: trip at 2026-12-04 14:32:05 MST; does rack_outlet5_off
+  l3power  L3_Power.power above 1.5 W       armed since 2026-12-04 09:10:44 MST, now 1.21 W
                                             no event yet; does rack_outlet5_off
 ```
 
-The guard states come from `data/logs/<reader>_guards.json`, which each reader
+Times are in the reader's `timezone` (UTC without one). The guard states come from `data/logs/<reader>_guards.json`, which each reader
 refreshes every 10 seconds and on every change. The command says when a reader
 has stopped (the last known state is shown), has not updated for over a minute,
 or has not run with guards yet. A reader reads `readers.yaml` only when it
@@ -820,6 +839,15 @@ So after a restart, look in `data/logs/` for what happened before it, for
 example `grep IGNORED data/logs/ch552_2026-12-04.log`. Guard events and
 power-meter metadata are also kept in their own files in `data/csv/`, and the
 data itself in CSV/ROOT and InfluxDB.
+
+### Why are the times in my files UTC?
+
+Without a `timezone:` setting, file names, CSV timestamps, logs, and guard
+events use UTC. Add `timezone: America/Denver` (or another name) under
+`defaults:`, run `./dashboard.sh validate`, then `resetscripts`: new files get
+local names and a `timestamp_local` column, and the old `timestamp_utc` column
+stays. Files written before the change keep their UTC names. See
+[[7] Files](#7-files-outputs-and-output_basename) for the full list.
 
 ### Short spikes disappear when I zoom out
 

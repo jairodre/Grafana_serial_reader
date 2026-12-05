@@ -13,6 +13,7 @@ defaults:
   baudrate: 115200
   outputs: [csv, root]             # [7] files saved for every reader
   log_days: 30                     # [7] a log file per reader and day in data/logs, kept 30 days
+  timezone: America/Denver         # [7] dates in file names, CSV, and logs in Mountain time
   measurement: arduino_data
 
 dashboards:                        # [9] optional: arrange a dashboard's panels yourself

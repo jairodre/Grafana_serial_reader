@@ -13,7 +13,7 @@ python3 -m venv "$BUILD_DIR/venv"
 for name in reader:reader-macos reader_manager:reader-manager-macos; do
     "$BUILD_DIR/venv/bin/python" -m PyInstaller --clean --onefile --name "${name#*:}" \
         --distpath "$READER_DIR/bin" --workpath "$BUILD_DIR/work" --specpath "$BUILD_DIR" \
-        --paths "$READER_DIR" --hidden-import pm1xx --hidden-import actions --hidden-import pyvisa_py \
+        --paths "$READER_DIR" --hidden-import pm1xx --hidden-import actions --collect-data tzdata --hidden-import pyvisa_py \
         --collect-submodules pyvisa_py --collect-all libusb_package \
         "$READER_DIR/${name%%:*}.py"
 done

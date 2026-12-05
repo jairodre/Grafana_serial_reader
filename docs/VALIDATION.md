@@ -62,6 +62,24 @@ generated files in `app/runtime/`; `.gitignore` added; scaffold helpers removed)
 - Not run here: real `docker compose` (path resolution checked against the
   Docker documentation), `dashboard.ps1`, and the packaging scripts.
 
+## 2026-12-05 update: `timezone` setting
+
+- `timezone: America/Denver` (defaults or per reader; default UTC) puts the
+  dates people read in local time: file names (`...MST.csv`), a
+  `timestamp_local` CSV column (UTC columns unchanged), metadata `*_local` keys,
+  `data/logs` dates and lines, guard events (`time_local`), guard status,
+  `./dashboard.sh guards`, and `{time}`. `validate` rejects unknown names.
+  `tzdata` added to the reader requirements and the packaging scripts.
+- Tests: winter `-07:00`/MST and summer `-06:00`/MDT; file stamps with and
+  without a time zone; CSV header and row; metadata keys; log files split at
+  local midnight (06:59:59 vs 07:00:00 UTC); timezone read from defaults and
+  overridden per reader; unknown name stops the reader with `FATAL` and
+  `validate` with a message; guard events get `time_local` while an older file
+  keeps its columns; guard messages and status in MST/MDT. 107 Python and 4
+  shell tests pass.
+- Not yet checked on the Pi (needs the image rebuilt with `tzdata`; `start`,
+  `restartall`, and `resetscripts` rebuild it).
+
 ## 2026-12-04 update: `guards` command
 
 - `./dashboard.sh guards` / `.\dashboard.ps1 guards` (manager `--guards`): reads

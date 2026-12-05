@@ -130,8 +130,17 @@ def is_json_template(template: str) -> bool:
     return probe.lstrip()[:1] in ("{", "[")
 
 
+def time_text(display_tz: Any = None) -> str:
+    """'2026-12-04 20:50:01 MST' in the reader's time zone, or '... UTC' without one."""
+    now = datetime.now(timezone.utc)
+    if display_tz is None:
+        return now.strftime("%Y-%m-%d %H:%M:%S UTC")
+    local = now.astimezone(display_tz)
+    return local.strftime("%Y-%m-%d %H:%M:%S ") + (local.tzname() or local.strftime("%z"))
+
+
 def utc_text() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    return time_text(None)
 
 
 def format_number(value: float) -> str:
@@ -703,9 +712,11 @@ class GuardRunner:
         on_event: Callable[[GuardEvent], None],
         clock: Callable[[], float] = time.monotonic,
         status_path: Path | None = None,
+        display_tz: Any = None,
     ) -> None:
         self.reader = reader
-        started = utc_text()
+        self.display_tz = display_tz
+        started = time_text(display_tz)
         self.states = [_GuardState(spec, channel, factor, unit, since=started)
                        for spec, channel, factor, unit in guards]
         self.secrets = secrets
@@ -748,13 +759,13 @@ class GuardRunner:
                 if not state.tripped:
                     if held_past:
                         state.tripped = True
-                        state.since = utc_text()
+                        state.since = time_text(self.display_tz)
                         state.normal_since = None
                         state.device_on = None
                         self._enqueue("trip", state, value, now)
                 elif held_normal:
                     state.tripped = False
-                    state.since = utc_text()
+                    state.since = time_text(self.display_tz)
                     state.past_since = None
                     state.device_on = None
                     self._enqueue("normal", state, value, now)
@@ -796,7 +807,8 @@ class GuardRunner:
                 "last_event": s.last_event,
                 "last_event_time": s.last_event_time,
             } for s in self.states]
-        return {"reader": self.reader, "updated": utc_text(), "stopped": stopped, "guards": guards}
+        return {"reader": self.reader, "updated": time_text(self.display_tz), "updated_epoch": time.time(),
+                "stopped": stopped, "guards": guards}
 
     def write_status(self, stopped: bool = False) -> None:
         if self.status_path is None:
@@ -851,7 +863,7 @@ class GuardRunner:
             "field": spec.field, "value": format_number(value), "unit": state.unit,
             "limit": format_number(spec.limit), "direction": spec.direction,
             "for_seconds": format_number(spec.for_seconds), "reason": reason, "result": result,
-            "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "time": time_text(self.display_tz),
         }
 
     def _run_with_retries(self, action: Action) -> str:
@@ -950,7 +962,7 @@ class GuardRunner:
 
     def _event(self, state: _GuardState, event: str, value: float, text: str) -> None:
         with self._lock:
-            state.last_event, state.last_event_time = event, utc_text()
+            state.last_event, state.last_event_time = event, time_text(self.display_tz)
         try:
             self.on_event(GuardEvent(datetime.now(timezone.utc), state.spec.label, event,
                                      value, state.unit, text))

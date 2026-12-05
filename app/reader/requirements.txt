@@ -13,3 +13,5 @@ libusb-package>=1.0.26,<2
 zeroconf>=0.130,<1
 psutil>=5.9,<8
 matplotlib>=3.8,<4
+# Time zone database for the `timezone:` setting (slim images and packaged programs)
+tzdata>=2024.1

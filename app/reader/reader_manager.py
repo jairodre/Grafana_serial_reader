@@ -39,6 +39,7 @@ class ReaderSpec:
     device_reset_seconds: float
     kind: str = "serial"  # "serial" or "pm1xx" (Thorlabs power meter over USB)
     has_guards: bool = False      # a sensor of this reader has guards: (needs .env, --project-root)
+    timezone: str = ""            # dates people read (file names, logs, ...); "" = UTC
     log_days: int = 30            # daily log files in data/logs kept this many days (0 = none)
     log_max_mb: float = 50.0      # at most this much log text per reader and day
     uses_commands: bool = False   # one of its guards runs a command action (needs scripts/)
@@ -278,6 +279,22 @@ def validate_sensor_config(data: dict[str, Any], reader_name: str) -> None:
                 )
 
 
+def check_timezone(value: Any, reader_name: str) -> str:
+    """'' (UTC) or a valid time zone name such as America/Denver."""
+    if value in (None, ""):
+        return ""
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    try:
+        ZoneInfo(str(value).strip())
+    except (ZoneInfoNotFoundError, ValueError):
+        raise ValueError(
+            f"Reader '{reader_name}' timezone {value!r} is not a known time zone: use a name such as "
+            "America/Denver (Mountain), America/Chicago, America/New_York, Europe/Berlin, or UTC"
+        ) from None
+    return str(value).strip()
+
+
 def parse_log_days(value: Any, reader_name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 3650:
         raise ValueError(f"Reader '{reader_name}' log_days must be a whole number of days, 0 to 3650 "
@@ -350,6 +367,7 @@ def load_specs(
             ),
             device_reset_seconds=float(merged.get("device_reset_seconds", 2)),
             kind="pm1xx" if is_power_meter(merged) else "serial",
+            timezone=check_timezone(merged.get("timezone"), str(name)),
             log_days=parse_log_days(merged.get("log_days", 30), str(name)),
             log_max_mb=parse_log_max_mb(merged.get("log_max_mb", 50), str(name)),
             has_guards=bool(guards),
@@ -666,7 +684,7 @@ BUILTIN_DEFAULTS: dict[str, Any] = {
 READER_KEY_ORDER = (
     "enabled", "port", "baudrate", "output_basename", "setup", "dashboard", "measurement",
     "sample_line", "delimiter", "pm1xx", "outputs", "csv_rotate_hours", "root_rotate_hours",
-    "root_batch_size", "device_reset_seconds", "log_days", "log_max_mb",
+    "root_batch_size", "device_reset_seconds", "timezone", "log_days", "log_max_mb",
 )
 SERIAL_ONLY_KEYS = ("sample_line", "delimiter", "baudrate", "device_reset_seconds")
 
@@ -1663,7 +1681,8 @@ def show_guards(config_path: Path, project_root: Path) -> int:
         elif status.get("stopped"):
             note = f"reader stopped at {status.get('updated', '?')}; last known state shown"
         else:
-            age = _status_age(status.get("updated", ""))
+            epoch = status.get("updated_epoch")
+            age = (time.time() - epoch) if isinstance(epoch, (int, float)) else _status_age(status.get("updated", ""))
             if age is not None and age > STALE_STATUS_SECONDS:
                 note = f"no update for {age / 60:.0f} min: is the reader running? (./dashboard.sh status)"
         if note:

@@ -277,6 +277,14 @@ class GuardStatusFileTests(ActionTestBase):
         self.assertFalse(status_path.with_name(status_path.name + ".tmp").exists())
 
 
+class TimeTextTests(unittest.TestCase):
+    def test_time_text_in_a_time_zone(self) -> None:
+        from zoneinfo import ZoneInfo
+
+        self.assertRegex(actions.time_text(None), r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC$")
+        self.assertRegex(actions.time_text(ZoneInfo("America/Denver")), r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} M[SD]T$")
+
+
 class ActionConfigTests(ActionTestBase):
     def test_netbooter_state_and_selftest(self) -> None:
         rack = actions.parse_actions(self.actions_section())["rack"]

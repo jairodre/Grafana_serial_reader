@@ -27,6 +27,48 @@ import yaml
 
 STOP_REQUESTED = False
 
+# Time zone for the dates people read (file names, timestamp_local, log files, guard
+# events, metadata). None = UTC only. Set from the reader's `timezone:` setting.
+DISPLAY_TZ: Any = None
+DISPLAY_TZ_NAME = ""
+
+
+def load_timezone(name: Any) -> Any:
+    """A zoneinfo time zone such as America/Denver; error for an unknown name."""
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    text = str(name or "").strip()
+    try:
+        return ZoneInfo(text)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise ValueError(
+            f"Unknown timezone {text!r}: use a name such as America/Denver, America/Chicago, "
+            "Europe/Berlin, or UTC"
+        ) from None
+
+
+def set_display_timezone(name: Any) -> None:
+    global DISPLAY_TZ, DISPLAY_TZ_NAME
+    if name in (None, ""):
+        DISPLAY_TZ, DISPLAY_TZ_NAME = None, ""
+        return
+    DISPLAY_TZ, DISPLAY_TZ_NAME = load_timezone(name), str(name).strip()
+
+
+def local_time(moment: datetime) -> datetime:
+    """`moment` in the display time zone (UTC when none is set)."""
+    return moment.astimezone(DISPLAY_TZ or timezone.utc)
+
+
+def file_stamp(moment: datetime | None = None) -> str:
+    """Time in data file names: 20261205T035001_123456Z (UTC) or 20261204T205001_123456MST."""
+    moment = moment or datetime.now(timezone.utc)
+    if DISPLAY_TZ is None:
+        return moment.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+    local = local_time(moment)
+    zone = re.sub(r"[^A-Za-z0-9+-]", "", local.tzname() or "") or local.strftime("%z")
+    return local.strftime("%Y%m%dT%H%M%S_%f") + zone
+
 
 @dataclass(frozen=True)
 class Channel:
@@ -131,12 +173,20 @@ def start_guards(
     def on_event(event: Any) -> None:
         print(f"[GUARD] {event.text}", flush=True)
         events_path.parent.mkdir(parents=True, exist_ok=True)
-        new = not events_path.exists()
+        if events_path.exists():
+            # Keep the columns of an existing file (one written before timezone: was set).
+            with events_path.open("r", encoding="utf-8") as stream:
+                with_local = "time_local" in stream.readline()
+            header = None
+        else:
+            with_local = DISPLAY_TZ is not None
+            header = ["time_utc", *(["time_local"] if with_local else []), "guard", "event", "value", "unit", "text"]
         with events_path.open("a", newline="", encoding="utf-8") as stream:
             writer = csv.writer(stream)
-            if new:
-                writer.writerow(["time_utc", "guard", "event", "value", "unit", "text"])
-            writer.writerow([event.time.isoformat(), event.guard, event.event,
+            if header:
+                writer.writerow(header)
+            writer.writerow([event.time.isoformat(), *([local_time(event.time).isoformat()] if with_local else []),
+                             event.guard, event.event,
                              "" if not math.isfinite(event.value) else f"{event.value:.9g}", event.unit, event.text])
         if influx_sink is not None:
             influx_sink.write_event(event.time, event.guard, event.event, event.text, event.value)
@@ -150,7 +200,7 @@ def start_guards(
     print(f"  Guard events: {events_path}")
     print(f"  Guard status: {status_path} (./dashboard.sh guards)")
     return actions_module.GuardRunner(str(args.reader or ""), entries, secrets, on_event,
-                                      status_path=status_path)
+                                      status_path=status_path, display_tz=DISPLAY_TZ)
 
 
 def grafana_units_metadata(channels: Sequence[Channel]) -> dict[str, str]:
@@ -393,7 +443,7 @@ def validate_basename(value: str) -> str:
 
 
 def utc_stamp() -> str:
-    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+    return file_stamp()
 
 
 class CsvSink:
@@ -408,15 +458,18 @@ class CsvSink:
         self.path = directory / f"{basename}_{session_stamp or utc_stamp()}.csv"
         self._stream = self.path.open("x", newline="", encoding="utf-8")
         self._writer = csv.writer(self._stream)
+        self.local = DISPLAY_TZ is not None
         self._writer.writerow(
             ["timestamp_utc", "timestamp_ns"]
+            + (["timestamp_local"] if self.local else [])
             + [channel.display_name for channel in channels]
         )
         self._stream.flush()
 
     def write(self, timestamp: datetime, values: Sequence[int | float]) -> None:
         timestamp_ns = int(timestamp.timestamp() * 1_000_000_000)
-        self._writer.writerow([timestamp.isoformat(), timestamp_ns, *values])
+        local = [local_time(timestamp).isoformat()] if self.local else []
+        self._writer.writerow([timestamp.isoformat(), timestamp_ns, *local, *values])
         self._stream.flush()
 
     def close(self) -> None:
@@ -666,7 +719,11 @@ def write_metadata_file(data_path: Path, metadata: dict[str, str]) -> Path:
         writer = csv.writer(stream)
         writer.writerow(["key", "value"])
         writer.writerow(["data_file", data_path.name])
-        writer.writerow(["file_started_utc", datetime.now(timezone.utc).isoformat()])
+        started = datetime.now(timezone.utc)
+        writer.writerow(["file_started_utc", started.isoformat()])
+        if DISPLAY_TZ is not None:
+            writer.writerow(["file_started_local", local_time(started).isoformat()])
+            writer.writerow(["timezone", DISPLAY_TZ_NAME])
         for key, value in metadata.items():
             writer.writerow([key, value])
     return path
@@ -884,7 +941,7 @@ def run_reader(args: argparse.Namespace) -> int:
                             guards.update(values)
                         valid += 1
                         if time.monotonic() - last_status >= args.status_seconds:
-                            print(f"[{timestamp.isoformat()}] valid={valid}, invalid={invalid}")
+                            print(f"[{local_time(timestamp).isoformat()}] valid={valid}, invalid={invalid}")
                             last_status = time.monotonic()
             except serial.SerialException as error:
                 print(f"[SERIAL ERROR] {error}; retrying in {args.reconnect_seconds}s")
@@ -978,6 +1035,9 @@ def run_power_meter_reader(args: argparse.Namespace, config: dict[str, Any]) -> 
                     print("[NOTE] This sensor head has no temperature sensor; temperature is saved as nan "
                           "and not sent to Grafana.", flush=True)
                 metadata = {**base_metadata, **info}
+                if DISPLAY_TZ is not None and info.get("meter_connected_utc"):
+                    metadata["meter_connected_local"] = local_time(
+                        datetime.fromisoformat(info["meter_connected_utc"])).isoformat()
                 if files is None:
                     files = Outputs(
                         data_dir=Path(args.data_dir).resolve(),
@@ -994,6 +1054,8 @@ def run_power_meter_reader(args: argparse.Namespace, config: dict[str, Any]) -> 
                 else:
                     files.metadata = metadata
                     files.note("reconnected_utc", info["meter_connected_utc"])
+                    if "meter_connected_local" in metadata:
+                        files.note("reconnected_local", metadata["meter_connected_local"])
                 next_time = time.monotonic()
                 while not should_stop(args.stop_file):
                     values = [meter.read(channel.name) for channel in channels]
@@ -1004,7 +1066,7 @@ def run_power_meter_reader(args: argparse.Namespace, config: dict[str, Any]) -> 
                     samples += 1
                     now = time.monotonic()
                     if now - last_status >= args.status_seconds:
-                        print(f"[{timestamp.isoformat()}] samples={samples}, meter errors={errors}", flush=True)
+                        print(f"[{local_time(timestamp).isoformat()}] samples={samples}, meter errors={errors}", flush=True)
                         last_status = now
                     next_time += period
                     delay = next_time - time.monotonic()
@@ -1136,8 +1198,8 @@ def self_test(args: argparse.Namespace) -> int:
 
 
 class DailyLog:
-    """data/logs/<reader>_<YYYY-MM-DD>.log (UTC dates): every line the reader prints,
-    with a UTC timestamp. Files older than `keep_days` days are deleted; after
+    """data/logs/<reader>_<YYYY-MM-DD>.log: every line the reader prints, with a
+    timestamp. Dates and times are in the reader's `timezone` (UTC when unset). Files older than `keep_days` days are deleted; after
     `max_bytes` in one day, further lines that day go only to the console."""
 
     def __init__(self, directory: Path, name: str, keep_days: int, max_bytes: int) -> None:
@@ -1178,8 +1240,10 @@ class DailyLog:
                     pass
 
     def write_line(self, line: str) -> None:
-        now = datetime.now(timezone.utc)
+        now = local_time(datetime.now(timezone.utc))
         day = now.strftime("%Y-%m-%d")
+        stamp = (now.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z" if DISPLAY_TZ is None
+                 else now.isoformat(timespec="milliseconds"))
         with self._lock:
             try:
                 if self._closed:
@@ -1188,11 +1252,11 @@ class DailyLog:
                     self._open(day)
                 if self._capped:
                     return
-                text = f"{now.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3]}Z {line}\n"
+                text = f"{stamp} {line}\n"
                 if self._written + len(text) > self.max_bytes:
-                    text = (f"{now.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3]}Z [LOG] daily limit of "
-                            f"{self.max_bytes / 1e6:g} MB reached; until midnight UTC new lines appear "
-                            "only in ./dashboard.sh logs\n")
+                    text = (f"{stamp} [LOG] daily limit of "
+                            f"{self.max_bytes / 1e6:g} MB reached; until midnight ({DISPLAY_TZ_NAME or 'UTC'}) "
+                            "new lines appear only in ./dashboard.sh logs\n")
                     self._capped = True
                 self._stream.write(text)
                 self._stream.flush()
@@ -1240,9 +1304,21 @@ def start_log_files(args: argparse.Namespace) -> DailyLog | None:
                    int(args.log_max_mb * 1_000_000))
     sys.stdout = TeeStream(sys.stdout, log)
     sys.stderr = TeeStream(sys.stderr, log)
-    print(f"  Log files:   {log.path_for(datetime.now(timezone.utc).strftime('%Y-%m-%d'))} "
+    print(f"  Log files:   {log.path_for(local_time(datetime.now(timezone.utc)).strftime('%Y-%m-%d'))} "
           f"(one per day, kept {args.log_days} days)")
     return log
+
+
+def apply_timezone(args: argparse.Namespace) -> None:
+    """Use the reader's `timezone:` (from defaults or the reader) for dates people read."""
+    name = None
+    try:
+        name = load_selected_config(Path(args.config).resolve(), args.reader).get("timezone")
+    except (OSError, ValueError):
+        pass  # a missing/invalid config is reported by the mode that needs it
+    set_display_timezone(name)
+    if DISPLAY_TZ is not None:
+        print(f"  Time zone:   {DISPLAY_TZ_NAME} (file names, timestamp_local, logs, guard events)")
 
 
 def stop_log_files(log: DailyLog) -> None:
@@ -1340,6 +1416,7 @@ def main(argv: Iterable[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     log: DailyLog | None = None
     try:
+        apply_timezone(args)
         if args.self_test:
             return self_test(args)
         if not args.serial:

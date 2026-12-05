@@ -818,6 +818,19 @@ class ReaderManagerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "log_max_mb must be a number above 0"):
                 manager.load_specs(path, root)
 
+    def test_timezone_setting_is_checked(self) -> None:
+        config = {"defaults": {"timezone": "America/Denver"},
+                  "readers": {"a": reader("/dev/ttyACM0"), "b": {**reader("/dev/ttyACM1"), "timezone": "UTC"}}}
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "readers.yaml"
+            path.write_text(yaml.safe_dump(config, sort_keys=False))
+            specs = {s.name: s for s in manager.load_specs(path, Path(temp))}
+            self.assertEqual((specs["a"].timezone, specs["b"].timezone), ("America/Denver", "UTC"))
+            config["readers"]["b"]["timezone"] = "MST7MDT-x"
+            path.write_text(yaml.safe_dump(config, sort_keys=False))
+            with self.assertRaisesRegex(ValueError, "Reader 'b' timezone 'MST7MDT-x' is not a known time zone"):
+                manager.load_specs(path, Path(temp))
+
     def test_database_and_grafana_logs_are_limited(self) -> None:
         compose = yaml.safe_load((ROOT / "app" / "compose.yaml").read_text())
         for name in ("influxdb", "grafana"):
