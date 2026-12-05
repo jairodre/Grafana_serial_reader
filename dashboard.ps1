@@ -1,5 +1,5 @@
 param(
-    [ValidateSet("init", "configure", "validate", "startservices", "start", "stop", "restartall", "resetscripts", "logs", "alllogs", "status", "credentials", "secret", "retention", "selftest", "wipedatabase", "freshinstall", "help")]
+    [ValidateSet("init", "configure", "validate", "startservices", "start", "stop", "restartall", "resetscripts", "logs", "alllogs", "status", "credentials", "secret", "guards", "retention", "selftest", "wipedatabase", "freshinstall", "help")]
     [string]$Command = "help",
     [string]$Name = ""
 )
@@ -356,6 +356,15 @@ function Set-Secret {
     Write-Host "Saved $Name in .env. Check it with .\dashboard.ps1 selftest, then apply it with .\dashboard.ps1 resetscripts."
 }
 
+# Outlet states (read from the devices; nothing is switched) and each guard's state.
+function Show-Guards {
+    Install-HostReader
+    $Invocation = Get-ManagerInvocation
+    $Arguments = @($Invocation.Prefix) + @("--config", "config\readers.yaml", "--project-root", ".", "--guards")
+    & $Invocation.Program @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "Could not show the guards." }
+}
+
 function Invoke-SelfTest {
     Install-HostReader
     $Invocation = Get-ManagerInvocation
@@ -489,7 +498,7 @@ Downloaded Grafana/InfluxDB images are kept as a reusable Docker cache.
 
 function Show-Help {
 @"
-Usage: .\dashboard.ps1 init|configure|validate|startservices|start|stop|restartall|resetscripts|logs|alllogs|status|credentials|secret NAME|retention|selftest|wipedatabase|freshinstall
+Usage: .\dashboard.ps1 init|configure|validate|startservices|start|stop|restartall|resetscripts|logs|alllogs|status|credentials|secret NAME|guards|retention|selftest|wipedatabase|freshinstall
   init          generate InfluxDB/Grafana credentials in .env
   configure     set up the reader step by step: COM port, baud rate, separator, a pasted
                 device line (creates matching fields), and saved file types
@@ -504,6 +513,7 @@ Usage: .\dashboard.ps1 init|configure|validate|startservices|start|stop|restarta
   status        show databases and reader-manager status
   credentials   show URLs, usernames, passwords, token location, and which action secrets are set
   secret NAME   store a password or URL for a guard action in .env (asked without showing it)
+  guards        show the outlet states (read only) and whether each guard is armed or tripped
   retention     apply INFLUX_RETENTION from .env to the existing default bucket
   selftest      test every enabled sensor configuration, CSV/ROOT writing, and guard actions
                 (actions are only checked: nothing is switched and no message is sent)
@@ -526,6 +536,7 @@ switch ($Command) {
     "status" { Show-Status }
     "credentials" { Show-Credentials }
     "secret" { Set-Secret }
+    "guards" { Show-Guards }
     "retention" { Set-BucketRetention }
     "selftest" { Invoke-SelfTest }
     "wipedatabase" { Clear-Database }

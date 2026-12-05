@@ -8,6 +8,7 @@
 # Start with dry_run: true (nothing is switched; logs and messages say WOULD),
 # check with ./dashboard.sh selftest (reads the outlet states, switches nothing),
 # then remove dry_run and run ./dashboard.sh resetscripts.
+# ./dashboard.sh guards shows the outlet states and whether each guard is armed or tripped.
 # To use: cp examples/guards-and-actions.yaml config/readers.yaml, set `port:`/`host:`,
 # then ./dashboard.sh validate, ./dashboard.sh selftest, ./dashboard.sh resetscripts
 

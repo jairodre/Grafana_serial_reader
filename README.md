@@ -539,17 +539,36 @@ that mixes `'` with those characters.
 ./dashboard.sh secret PDU_PASSWORD   # asks for the value without showing it, saves it in .env
 ./dashboard.sh selftest              # checks each action: switches nothing, sends nothing
 ./dashboard.sh credentials           # lists which action secrets are set (names only)
+./dashboard.sh guards                # outlet states and whether each guard is armed or tripped
 ```
 
 **Setting one up:** add the action and the guard with `dry_run: true`; run
 `validate`, `secret` for each name it asks for, `selftest`, and
-`resetscripts`. Lower the limit for a moment to see a "WOULD switch" line in
+`resetscripts`; `./dashboard.sh guards` then shows each guard armed. Lower the limit for a moment to see a "WOULD switch" line in
 `./dashboard.sh logs`, put it back, then remove `dry_run` and run
 `resetscripts` again.
 
 **Where events show up:** `[GUARD]` lines in `./dashboard.sh logs`; one line
 per event in `data/csv/<output_basename>_guard_events.csv`; and markers on the
 reader's Grafana dashboard ("Guard events" in the dashboard's annotations).
+
+**Checking the guards now:** `./dashboard.sh guards` reads each netBooter's
+outlet state (read-only; nothing is switched) and shows every guard:
+
+```text
+Actions (read now; nothing is switched):
+  rack_outlet5_off     netBooter 192.168.1.100      outlet 5: OFF
+Guards:
+  ch552    L2_Total.Total above 4           TRIPPED since 2026-12-04 21:32:05 UTC, now 4.21  [dry run]
+                                            last event: trip at 2026-12-04 21:32:05 UTC; does rack_outlet5_off
+  l3power  L3_Power.power above 1.5 W       armed since 2026-12-04 16:10:44 UTC, now 1.21 W
+                                            no event yet; does rack_outlet5_off
+```
+
+The guard states come from `data/logs/<reader>_guards.json`, which each reader
+refreshes every 10 seconds and on every change. The command says when a reader
+has stopped (the last known state is shown), has not updated for over a minute,
+or has not run with guards yet.
 
 A complete setup is in `examples/guards-and-actions.yaml`. Your own scripts for
 `command` actions go in `scripts/` (on Linux it is mounted into the reader's
@@ -777,8 +796,9 @@ passwords are not set this way: `init` creates them.
 
 ### A guard did not switch anything
 
-Look for `[GUARD]` lines in `./dashboard.sh logs` (or `data/logs/`) and in
-`data/csv/<output_basename>_guard_events.csv`. Then check: is `dry_run: true`
+Run `./dashboard.sh guards` (is the guard armed or tripped, what is the value,
+is the outlet on?), and look for `[GUARD]` lines in `./dashboard.sh logs` (or
+`data/logs/`) and in `data/csv/<output_basename>_guard_events.csv`. Then check: is `dry_run: true`
 still set (it only logs "WOULD switch")? Did every reading stay past the limit
 for the whole `for_seconds` (one normal reading restarts the count)? Is the limit
 in the field's unit? Does `./dashboard.sh selftest` say the action's login
@@ -822,6 +842,7 @@ Linux/Raspberry Pi/macOS commands use `./dashboard.sh`; Windows uses
 | `alllogs` | Follow reader, InfluxDB, and Grafana logs |
 | `credentials` | Show URLs/logins, token location, and which action secrets are set |
 | `secret NAME` | Store a password or URL for a guard action in `.env` (asked without showing it) |
+| `guards` | Show the outlet states (read only) and whether each guard is armed or tripped |
 | `retention` | Apply `.env` retention to an existing default bucket |
 | `validate` | Check YAML without opening serial ports |
 | `selftest` | Test configured sample parsing, selected CSV/ROOT writers, and guard actions (nothing switched or sent) |
@@ -861,7 +882,8 @@ lab-dashboard/
 ├── data/                    OUTPUT your CSV and ROOT files, and the readers' log files
 │   ├── csv/
 │   ├── root/
-│   └── logs/                     <reader>_<date>.log, one per reader and day
+│   └── logs/                     <reader>_<date>.log, one per reader and day;
+│                                 <reader>_guards.json, the current guard states
 │
 ├── docs/                    READ   this guide + validation record
 │
@@ -901,7 +923,8 @@ existing installation to the new layout”.
 6. Monitor `docker system df`, `du -sh data`, and `df -h` on constrained hosts.
 7. If you use guards: `credentials` shows every action secret as set, `selftest`
    reports each action OK, a test with `dry_run: true` showed the expected
-   "WOULD switch" line, and `dry_run` has been removed.
+   "WOULD switch" line, `dry_run` has been removed, and `guards` shows every
+   guard armed and the outlets on.
 8. Check that `data/logs/` gets one file per reader, and include it in the disk
    monitoring above (`log_days` and `log_max_mb` bound its size).
 

@@ -62,6 +62,20 @@ generated files in `app/runtime/`; `.gitignore` added; scaffold helpers removed)
 - Not run here: real `docker compose` (path resolution checked against the
   Docker documentation), `dashboard.ps1`, and the packaging scripts.
 
+## 2026-12-04 update: `guards` command
+
+- `./dashboard.sh guards` / `.\dashboard.ps1 guards` (manager `--guards`): reads
+  each used netBooter's outlet states (`$A5`, read-only) and each enabled
+  reader's `data/logs/<reader>_guards.json`, which the reader rewrites at start,
+  after each guard job, every 10 s, and on stop (`"stopped": true`).
+- Tests: the status file goes from armed to tripped (value, last event, device
+  off, time), is written atomically, and is marked stopped on close; the
+  command shows the outlet state from a simulated netBooter, guards without a
+  status file, a tripped guard with unit, value, last event, actions, and dry
+  run, a stale status (over 60 s), a stopped reader, and "No guards are
+  configured"; nothing is switched. 100 Python and 4 shell tests pass.
+- `dashboard.ps1` received static review only. Not yet run on the Pi.
+
 ## 2026-12-04 update: reader log files and Docker log limits
 
 - Each reader writes everything it prints to `data/logs/<reader>_<UTC date>.log`

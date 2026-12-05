@@ -84,6 +84,15 @@ def guard_events_file(data_dir: Path, basename: str) -> Path:
     return data_dir / "csv" / f"{basename}_guard_events.csv"
 
 
+def file_safe_name(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("._") or "reader"
+
+
+def guard_status_file(data_dir: Path, reader_name: str) -> Path:
+    """Read by ./dashboard.sh guards: the current state of this reader's guards."""
+    return data_dir / "logs" / f"{file_safe_name(reader_name)}_guards.json"
+
+
 def start_guards(
     args: argparse.Namespace,
     channels: Sequence[Channel],
@@ -137,8 +146,11 @@ def start_guards(
         clear = "" if spec.clear == spec.limit else f", normal at {spec.clear:g}"
         print(f"  Guard:       {spec.sensor}.{spec.field} {spec.direction} {spec.limit:g} {unit} "
               f"for {spec.for_seconds:g} s{clear} -> {what}{' (dry run)' if spec.dry_run else ''}")
+    status_path = guard_status_file(Path(args.data_dir).resolve(), str(args.reader or args.file))
     print(f"  Guard events: {events_path}")
-    return actions_module.GuardRunner(str(args.reader or ""), entries, secrets, on_event)
+    print(f"  Guard status: {status_path} (./dashboard.sh guards)")
+    return actions_module.GuardRunner(str(args.reader or ""), entries, secrets, on_event,
+                                      status_path=status_path)
 
 
 def grafana_units_metadata(channels: Sequence[Channel]) -> dict[str, str]:
@@ -1130,7 +1142,7 @@ class DailyLog:
 
     def __init__(self, directory: Path, name: str, keep_days: int, max_bytes: int) -> None:
         self.directory = directory
-        self.name = re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("._") or "reader"
+        self.name = file_safe_name(name)
         self.keep_days = keep_days
         self.max_bytes = max_bytes
         self._lock = threading.Lock()

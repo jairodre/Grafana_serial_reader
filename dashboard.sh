@@ -426,6 +426,19 @@ self_test() {
     fi
 }
 
+# Outlet states (read from the devices; nothing is switched) and each guard's state.
+show_guards() {
+    if [[ "$OS" == "Linux" ]]; then
+        build_reader_image >/dev/null
+        docker run --rm -v "$PROJECT_DIR:/project:ro" -w /project "$READER_IMAGE" \
+            python /app/reader_manager.py --config /project/config/readers.yaml --project-root /project --guards
+    else
+        prepare_host_python >/dev/null
+        local manager=(); while IFS= read -r line; do manager+=("$line"); done < <(manager_command)
+        "${manager[@]}" --config "$READERS_CONFIG" --project-root "$PROJECT_DIR" --guards
+    fi
+}
+
 wipe_database() {
     cat <<EOF
 WARNING: wipedatabase deletes only Docker-managed dashboard/database state:
@@ -544,7 +557,7 @@ EOF
 
 help_text() {
     cat <<EOF
-Usage: $0 {init|configure|validate|startservices|start|stop|restartall|resetscripts|logs|alllogs|status|credentials|secret NAME|retention|selftest|wipedatabase|freshinstall}
+Usage: $0 {init|configure|validate|startservices|start|stop|restartall|resetscripts|logs|alllogs|status|credentials|secret NAME|guards|retention|selftest|wipedatabase|freshinstall}
   init          generate InfluxDB/Grafana credentials in .env
   configure     set up the reader step by step: port, baud rate, separator, a pasted
                 device line (creates matching fields), and saved file types
@@ -559,6 +572,7 @@ Usage: $0 {init|configure|validate|startservices|start|stop|restartall|resetscri
   status        show databases and every reader instance
   credentials   show URLs, usernames, passwords, token location, and which action secrets are set
   secret NAME   store a password or URL for a guard action in .env (asked without showing it)
+  guards        show the outlet states (read only) and whether each guard is armed or tripped
   retention     apply INFLUX_RETENTION from .env to the existing default bucket
   selftest      test every enabled sensor configuration, CSV/ROOT writing, and guard actions
                 (actions are only checked: nothing is switched and no message is sent)
@@ -581,6 +595,7 @@ case "${1:-help}" in
     status) status ;;
     credentials) credentials ;;
     secret) set_secret "${2:-}" ;;
+    guards) show_guards ;;
     retention) apply_retention ;;
     selftest) self_test ;;
     wipedatabase) wipe_database ;;

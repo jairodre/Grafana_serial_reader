@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -691,6 +692,67 @@ class ReaderManagerTests(unittest.TestCase):
             with redirect_stdout(out):
                 self.assertFalse(manager.test_actions(path, root))
             self.assertIn("FAILED rack_outlet5_off: login refused (HTTP 401)", out.getvalue())
+
+    def test_guards_command_shows_outlets_and_guard_states(self) -> None:
+        import io
+        import json
+        from contextlib import redirect_stdout
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from test_actions import FakeDevices
+
+        devices = FakeDevices()
+        self.addCleanup(devices.close)
+        devices.bits = "01111"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / ".env").write_text("PDU_PASSWORD=pw\nNOTIFY_URL=http://x\n")
+            config = self.guarded_config(f"127.0.0.1:{devices.port}")
+            config["readers"]["ch552"]["sensors"]["Sensor"]["guards"][0]["dry_run"] = True
+            path = root / "readers.yaml"
+            path.write_text(yaml.safe_dump(config, sort_keys=False))
+
+            def run() -> str:
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    self.assertEqual(manager.show_guards(path, root), 0)
+                return out.getvalue()
+
+            text = run()
+            self.assertIn(f"rack_outlet5_off     netBooter 127.0.0.1:{devices.port}", text)
+            self.assertIn("outlet 5: OFF", text)
+            self.assertIn("relay1_off           command (cannot report a device state)", text)
+            self.assertIn("no status yet", text)
+            self.assertIn("Sensor.Total above 4", text)
+            self.assertIn("state unknown  [dry run]", text)
+
+            logs = root / "data" / "logs"
+            logs.mkdir(parents=True)
+            now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+            status = {"reader": "ch552", "updated": now, "stopped": False, "guards": [{
+                "guard": "Sensor.Total above 4", "unit": "A", "state": "tripped", "since": now,
+                "value": 4.21, "last_event": "trip", "last_event_time": now}]}
+            (logs / "ch552_guards.json").write_text(json.dumps(status))
+            text = run()
+            self.assertIn(f"Sensor.Total above 4 A           TRIPPED since {now}, now 4.21 A  [dry run]", text)
+            self.assertIn(f"last event: trip at {now}; does rack_outlet5_off, relay1_off", text)
+            self.assertNotIn("no status yet", text)
+            self.assertEqual(devices.bits, "01111")          # nothing was switched
+
+            status["updated"] = "2026-01-01 00:00:00 UTC"
+            (logs / "ch552_guards.json").write_text(json.dumps(status))
+            self.assertIn("is the reader running?", run())
+            status["stopped"] = True
+            (logs / "ch552_guards.json").write_text(json.dumps(status))
+            self.assertIn("reader stopped at 2026-01-01 00:00:00 UTC; last known state shown", run())
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "readers.yaml"
+            path.write_text(yaml.safe_dump({"readers": {"a": reader("/dev/ttyACM0")}}))
+            out = io.StringIO()
+            with redirect_stdout(out):
+                manager.show_guards(path, Path(temp))
+            self.assertIn("No guards are configured", out.getvalue())
 
     def test_configure_keeps_actions_and_guards(self) -> None:
         config = self.guarded_config()

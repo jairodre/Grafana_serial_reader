@@ -252,6 +252,31 @@ class GuardBehaviourTests(ActionTestBase):
         self.assertEqual(self.devices.messages[1], {"get": "/send?text=a & b 2.5"})
 
 
+class GuardStatusFileTests(ActionTestBase):
+    def test_status_file_follows_the_guard(self) -> None:
+        clock = FakeClock()
+        status_path = Path(self.temp.name) / "logs" / "ch552_guards.json"
+        parsed = actions.parse_actions(self.actions_section())
+        guard = actions.parse_guards("L2_Total", {"fields": [{"name": "Total"}],
+                                                  "guards": [{"above": 4, "do": ["rack"]}]}, parsed)[0]
+        runner = actions.GuardRunner("ch552", [(guard, 0, 1.0, "A")], actions.Secrets(self.env),
+                                     lambda event: None, clock=clock, status_path=status_path)
+        first = json.loads(status_path.read_text())
+        self.assertEqual((first["reader"], first["stopped"]), ("ch552", False))
+        self.assertEqual({k: first["guards"][0][k] for k in ("guard", "state", "unit", "actions", "value", "last_event")},
+                         {"guard": "L2_Total.Total above 4", "state": "armed", "unit": "A",
+                          "actions": ["rack"], "value": None, "last_event": ""})
+        runner.update([4.21])
+        self.settle(runner)
+        tripped = json.loads(status_path.read_text())["guards"][0]
+        self.assertEqual((tripped["state"], tripped["value"], tripped["last_event"], tripped["device_on"]),
+                         ("tripped", 4.21, "trip", False))
+        self.assertRegex(tripped["since"], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC$")
+        runner.close()
+        self.assertTrue(json.loads(status_path.read_text())["stopped"])
+        self.assertFalse(status_path.with_name(status_path.name + ".tmp").exists())
+
+
 class ActionConfigTests(ActionTestBase):
     def test_netbooter_state_and_selftest(self) -> None:
         rack = actions.parse_actions(self.actions_section())["rack"]

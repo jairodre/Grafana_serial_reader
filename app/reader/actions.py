@@ -53,6 +53,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 STATUS_SECONDS = 10.0       # how often a tripped guard reads its device's state
+STATUS_FILE_SECONDS = 10.0  # how often the reader refreshes its guard status file
 RETRIES = 3                 # attempts per action run
 RETRY_DELAY_SECONDS = 3.0
 FAILED_RETRY_SECONDS = 60.0  # after a failed switch, wait this long before trying again
@@ -127,6 +128,10 @@ def is_json_template(template: str) -> bool:
     except ValueError:
         return False
     return probe.lstrip()[:1] in ("{", "[")
+
+
+def utc_text() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
 def format_number(value: float) -> str:
@@ -672,6 +677,9 @@ class _GuardState:
     last_value: float = float("nan")
     busy: bool = False
     retry_after: float = 0.0         # after a failed switch: no new attempt before this time
+    since: str = ""                  # UTC time of the last armed/tripped change
+    last_event: str = ""
+    last_event_time: str = ""
 
 
 @dataclass
@@ -694,17 +702,24 @@ class GuardRunner:
         secrets: Secrets,
         on_event: Callable[[GuardEvent], None],
         clock: Callable[[], float] = time.monotonic,
+        status_path: Path | None = None,
     ) -> None:
         self.reader = reader
-        self.states = [_GuardState(spec, channel, factor, unit) for spec, channel, factor, unit in guards]
+        started = utc_text()
+        self.states = [_GuardState(spec, channel, factor, unit, since=started)
+                       for spec, channel, factor, unit in guards]
         self.secrets = secrets
         self.on_event = on_event
         self.clock = clock
+        self.status_path = status_path
+        self._status_lock = threading.Lock()
+        self._next_status_file = 0.0
         self._lock = threading.Lock()
         self._jobs: queue.Queue[tuple[str, _GuardState, float] | None] = queue.Queue()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._worker, name="guards", daemon=True)
         self._thread.start()
+        self.write_status()
 
     # -- reader thread -------------------------------------------------------
     def update(self, values: list[float]) -> None:
@@ -733,11 +748,13 @@ class GuardRunner:
                 if not state.tripped:
                     if held_past:
                         state.tripped = True
+                        state.since = utc_text()
                         state.normal_since = None
                         state.device_on = None
                         self._enqueue("trip", state, value, now)
                 elif held_normal:
                     state.tripped = False
+                    state.since = utc_text()
                     state.past_since = None
                     state.device_on = None
                     self._enqueue("normal", state, value, now)
@@ -756,6 +773,43 @@ class GuardRunner:
         self._stop.set()
         self._jobs.put(None)
         self._thread.join(timeout=timeout)
+        self.write_status(stopped=True)
+
+    # -- status file (read by ./dashboard.sh guards) -------------------------
+    def status(self, stopped: bool = False) -> dict[str, Any]:
+        with self._lock:
+            guards = [{
+                "guard": s.spec.label,
+                "sensor": s.spec.sensor,
+                "field": s.spec.field,
+                "direction": s.spec.direction,
+                "limit": s.spec.limit,
+                "clear": s.spec.clear,
+                "for_seconds": s.spec.for_seconds,
+                "unit": s.unit,
+                "actions": [a.name for a in s.spec.actions],
+                "dry_run": s.spec.dry_run,
+                "state": "tripped" if s.tripped else "armed",
+                "since": s.since,
+                "value": s.last_value if math.isfinite(s.last_value) else None,
+                "device_on": s.device_on,
+                "last_event": s.last_event,
+                "last_event_time": s.last_event_time,
+            } for s in self.states]
+        return {"reader": self.reader, "updated": utc_text(), "stopped": stopped, "guards": guards}
+
+    def write_status(self, stopped: bool = False) -> None:
+        if self.status_path is None:
+            return
+        data = self.status(stopped)
+        with self._status_lock:
+            try:
+                self.status_path.parent.mkdir(parents=True, exist_ok=True)
+                temporary = self.status_path.with_name(self.status_path.name + ".tmp")
+                temporary.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
+                temporary.replace(self.status_path)
+            except OSError:
+                pass  # status is informational; never disturb the reader
 
     # -- worker thread -------------------------------------------------------
     def _worker(self) -> None:
@@ -766,6 +820,9 @@ class GuardRunner:
                 job = None
                 if not self._stop.is_set():
                     self._poll_states()
+                    if self.clock() >= self._next_status_file:
+                        self._next_status_file = self.clock() + STATUS_FILE_SECONDS
+                        self.write_status()
                     continue
             if job is None:
                 if self._stop.is_set() and self._jobs.empty():
@@ -783,6 +840,7 @@ class GuardRunner:
                 with self._lock:
                     state.busy = False
                     state.next_status = self.clock() + STATUS_SECONDS
+                self.write_status()
 
     def _values(self, state: _GuardState, value: float, event: str, result: str = "") -> dict[str, Any]:
         spec = state.spec
@@ -891,6 +949,8 @@ class GuardRunner:
         return on if known else None
 
     def _event(self, state: _GuardState, event: str, value: float, text: str) -> None:
+        with self._lock:
+            state.last_event, state.last_event_time = event, utc_text()
         try:
             self.on_event(GuardEvent(datetime.now(timezone.utc), state.spec.label, event,
                                      value, state.unit, text))

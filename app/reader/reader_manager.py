@@ -14,6 +14,7 @@ import tempfile
 import time
 import platform
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -1590,6 +1591,95 @@ def run_self_tests(
     return 0
 
 
+STALE_STATUS_SECONDS = 60   # a running reader refreshes its guard status every 10 s
+
+
+def _status_age(text: str) -> float | None:
+    try:
+        moment = datetime.strptime(text, "%Y-%m-%d %H:%M:%S UTC").replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+    return (datetime.now(timezone.utc) - moment).total_seconds()
+
+
+def _number_text(value: Any) -> str:
+    return f"{value:.6g}" if isinstance(value, (int, float)) else "?"
+
+
+def show_guards(config_path: Path, project_root: Path) -> int:
+    """./dashboard.sh guards: the outlet states, read now from the devices (nothing is
+    switched), and each guard's state from data/logs/<reader>_guards.json."""
+    actions_module = load_actions()
+    data = read_yaml(config_path)
+    actions = actions_module.parse_actions(data.get("actions"), workdir=project_root)
+    defaults = data.get("defaults", {}) or {}
+    readers: list[tuple[str, list[Any]]] = []
+    for name, raw in data["readers"].items():
+        if isinstance(raw, dict) and raw.get("enabled", False):
+            guards = actions_module.reader_guards(reader_config(defaults, raw), actions)
+            if guards:
+                readers.append((str(name), guards))
+    if not readers:
+        print("No guards are configured: add guards: under a sensor and an actions: section "
+              "(see examples/guards-and-actions.yaml).")
+        return 0
+
+    used = {a.name: a for _, guards in readers for g in guards for a in g.actions}
+    secrets = actions_module.Secrets(project_root / ".env")
+    print("Actions (read now; nothing is switched):")
+    for name, action in used.items():
+        if action.reads_state:
+            try:
+                state = action.state(secrets)
+                shown = f"outlet {getattr(action, 'outlet', '?')}: {state.upper() if state else 'unknown'}"
+            except Exception as error:
+                shown = f"cannot read the state: {error}"
+            where = f"netBooter {action.host}" if action.type_name == "netbooter" else action.type_name
+            print(f"  {name:<20} {where:<28} {shown}")
+        else:
+            print(f"  {name:<20} {action.type_name} (cannot report a device state)")
+
+    print("Guards:")
+    logs = project_root / "data" / "logs"
+    width = max(len(name) for name, _ in readers)
+    for name, guards in readers:
+        path = logs / f"{re.sub(r'[^A-Za-z0-9_.-]+', '_', name).strip('._') or 'reader'}_guards.json"
+        try:
+            status = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            status = None
+        entries = list(status.get("guards", [])) if isinstance(status, dict) else []
+        note = ""
+        if status is None:
+            note = "no status yet: the reader has not started with guards (start or resetscripts)"
+        elif status.get("stopped"):
+            note = f"reader stopped at {status.get('updated', '?')}; last known state shown"
+        else:
+            age = _status_age(status.get("updated", ""))
+            if age is not None and age > STALE_STATUS_SECONDS:
+                note = f"no update for {age / 60:.0f} min: is the reader running? (./dashboard.sh status)"
+        if note:
+            print(f"  {name:<{width}}  ({note})")
+        for guard in guards:
+            unit = ""
+            entry = next((e for e in entries if e.get("guard") == guard.label), None)
+            if entry is not None:
+                entries.remove(entry)
+                unit = f" {entry.get('unit')}" if entry.get("unit") else ""
+            title = f"{guard.label}{unit}"
+            flags = "  [dry run]" if guard.dry_run else ""
+            if entry is None:
+                print(f"  {name:<{width}}  {title:<32} state unknown{flags}")
+                continue
+            state = "TRIPPED" if entry.get("state") == "tripped" else "armed"
+            print(f"  {name:<{width}}  {title:<32} {state} since {entry.get('since', '?')}, "
+                  f"now {_number_text(entry.get('value'))}{unit}{flags}")
+            last = (f"last event: {entry['last_event']} at {entry['last_event_time']}"
+                    if entry.get("last_event") else "no event yet")
+            print(f"  {'':<{width}}  {'':<32} {last}; does {', '.join(guard_action.name for guard_action in guard.actions)}")
+    return 0
+
+
 def test_actions(config_path: Path, project_root: Path) -> bool:
     """Check every action a guard of an enabled reader uses, without switching anything
     or sending a message: a netbooter reads its outlet states, http/notify check that
@@ -1700,6 +1790,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--print-ports", action="store_true")
     parser.add_argument("--print-meters", action="store_true", help="Ports of power-meter readers")
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--guards", action="store_true",
+                        help="Show outlet states (read-only) and the state of every guard")
     parser.add_argument("--run", action="store_true")
     parser.add_argument(
         "--write-dashboards",
@@ -1759,6 +1851,8 @@ def main() -> int:
                 if spec.kind == "pm1xx":
                     print(spec.port)
             return 0
+        if args.guards:
+            return show_guards(config_path, project_root)
         if args.self_test:
             return run_self_tests(specs, project_root, config_path)
         if args.run:
