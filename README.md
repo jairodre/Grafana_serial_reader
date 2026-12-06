@@ -257,11 +257,12 @@ Dashboards → Serial Sensors
 
 **What it saves to files** `[7]`:
 
-- `data/csv/current_data_<time>.csv` and `data/root/current_data_<time>.root` with
-  6 columns (L2 U1 … Vref; `spare` is dropped);
-- `data/csv/scale_data_<time>.csv` with `raw` and `weight`;
-- `data/csv/laser_power_<time>.csv` and `data/root/laser_power_<time>.root` with
-  `power` and `temperature`, plus `data/csv/laser_power_<time>_metadata.csv` with
+- `data/csv/current_data_<day>.csv` and `data/root/current_data_<day>.root` with
+  6 columns (L2 U1 … Vref; `spare` is dropped), one file per day (the default
+  rotation of 24 h), whatever the number of restarts `[7]`;
+- `data/csv/scale_data_<day>.csv` with `raw` and `weight`;
+- `data/csv/laser_power_<day>.csv` and `data/root/laser_power_<day>.root` with
+  `power` and `temperature`, plus `data/csv/laser_power_<day>_metadata.csv` with
   the meter and its settings `[8]`;
 - `data/csv/current_data_guard_events.csv`: one line each time the L2 Total
   guard trips or is back to normal `[10]`;
@@ -325,8 +326,49 @@ the panels yourself, see [Arranging a dashboard](#arranging-a-dashboard-dashboar
 
 `outputs: [csv]`, `[root]`, or `[csv, root]` chooses the saved file types (InfluxDB
 for Grafana is always written). `output_basename` is the file-name prefix in
-`data/csv/` and `data/root/`; `csv_rotate_hours` / `root_rotate_hours` start a new
-file after that many hours (`0` = never).
+`data/csv/` and `data/root/`.
+
+**Rotation: fixed slots of the calendar.** `csv_rotate_hours` and
+`root_rotate_hours` (default `24`) cut time into slots that start at 00:00 on the
+1st of each month (in `timezone`, else UTC). With 96 h the slots of a month are
+the 1st–4th, 5th–8th, …, 29th–end; the last slot of a month is shorter, and the
+next month starts fresh on the 1st. `0` = one file per month. Every row goes to
+the slot of its own time stamp, so stops, restarts, and `resetscripts` do not
+create extra files:
+
+| | CSV | ROOT |
+|---|---|---|
+| File | `data/csv/<basename>_<slot>.csv`, e.g. `current_data_2026-12-05.csv` | `data/root/<basename>_<slot>.root` |
+| A restart in the same slot | appends to the same file (one header) | writes a new piece in `data/root/<day>/` (ROOT files are never appended) |
+| When the slot ends | the next row opens the next file | the pieces of the slot are merged into `<basename>_<slot>.root`; the pieces and the empty day folders are deleted only after the merged file was read back and checked |
+
+Slot names are dates (`2026-12-05`) when the length is whole days or a month,
+and date and time (`2026-12-06T1200`) for shorter slots. Lengths that divide a
+day (1, 2, 3, 4, 6, 8, 12, 24 h) or whole days give the same times every day;
+other lengths (such as 10 or 36 h) work, but `./dashboard.sh validate` warns
+because the times shift from day to day. Daylight saving is handled: on the days
+the clocks change, a 24 h slot lasts 23 or 25 real hours.
+
+What protects the data:
+
+- CSV rows are flushed one by one. A last line cut by a crash or power cut is
+  removed at the next start (`[FILES] … removed an incomplete last line`).
+- An existing CSV file is appended to only when its header is exactly the same;
+  after a change of fields the slot continues in `<basename>_<slot>_2.csv`.
+- A CSV file is locked while a reader writes it, so a second reader process
+  cannot write into the same file.
+- A merge writes `<file>.root.merging` first, reads it back (same number of
+  entries, same branches), and only then renames it and deletes the pieces. A
+  stop during a merge stops it within a few seconds and leaves the pieces; the
+  next start removes the half-written temporary file and merges again. Pieces
+  with other branches (fields changed during the slot) go to
+  `<basename>_<slot>_2.root`; a piece that cannot be read is kept and reported.
+- If the computer's clock goes back, rows stay in the current files (one
+  warning in the log).
+
+`file_slots: false` (under `defaults:` or on one reader) brings back the older
+naming: new `<basename>_<start time>.csv`/`.root` files at every start, rotated
+after that many hours of running.
 
 **Time zone.** By default every date people read is UTC. With
 `timezone: America/Denver` (Mountain time; any name such as `America/Chicago`,
@@ -335,7 +377,8 @@ those dates are in that time zone, with daylight saving handled automatically:
 
 | Where | Without `timezone` | With `timezone: America/Denver` |
 |---|---|---|
-| File names | `current_data_20261205T035001_123456Z.csv` | `current_data_20261204T205001_123456MST.csv` |
+| File names (slots) | `current_data_2026-12-05.csv`: the UTC day | `current_data_2026-12-04.csv`: the Mountain-time day |
+| ROOT piece names (and the names with `file_slots: false`) | `…_20261205T035001_123456Z.root` | `…_20261204T205001_123456MST.root` |
 | CSV columns | `timestamp_utc`, `timestamp_ns`, values | also `timestamp_local`, e.g. `2026-12-04T20:50:01.123-07:00` |
 | `data/logs` file dates and line times | UTC, new file at UTC midnight | Mountain time, new file at local midnight |
 | Guard events, `./dashboard.sh guards`, messages' `{time}`, power-meter metadata | UTC | Mountain time (`MST`/`MDT`), plus UTC where it was already written |
@@ -378,8 +421,9 @@ Next to each data file, `<data file>_metadata.csv` (`key,value` rows) records
 when the file started and the meter connected, the meter model, serial number,
 firmware, VISA address, sensor head, the requested and actual wavelength and
 bandwidth, range mode, sample rate, and whether temperature is supported. The
-ROOT file carries the same metadata. A new data file (rotation or restart) gets
-its own metadata file. If the meter is unplugged, the reader keeps retrying,
+ROOT file carries the same metadata. Each slot gets its own metadata file, and
+each restart in the slot adds its settings to it after a `run_started_utc` line,
+so the settings of earlier runs are kept. If the meter is unplugged, the reader keeps retrying,
 continues in the same files, and adds a `reconnected_utc` line.
 
 On the Raspberry Pi and the Mac nothing extra is installed (libusb comes with the
@@ -840,6 +884,21 @@ example `grep IGNORED data/logs/ch552_2026-12-04.log`. Guard events and
 power-meter metadata are also kept in their own files in `data/csv/`, and the
 data itself in CSV/ROOT and InfluxDB.
 
+### What happens to the files when I stop or restart?
+
+Nothing is lost and no extra files appear: within the same slot the CSV file is
+continued, and each run leaves one ROOT piece in `data/root/<day>/`. When the
+first row of the next slot arrives, the pieces of the ended slot are merged into
+`data/root/<basename>_<slot>.root` and deleted; if the reader is stopped then,
+the merge happens at the next start. The log shows each step
+(`grep FILES data/logs/<reader>_<date>.log`). A piece that stays in a day folder
+was not merged for the reason the log gives; it is still a complete ROOT file.
+
+Changing `csv_rotate_hours` or `root_rotate_hours` takes effect at the next
+`resetscripts`: the slots are recomputed with the new length (the CSV may
+continue in the same file or start a new one), and ROOT pieces written with the
+old length are still merged by their own length.
+
 ### Why are the times in my files UTC?
 
 Without a `timezone:` setting, file names, CSV timestamps, logs, and guard
@@ -919,7 +978,7 @@ lab-dashboard/
 │
 └── app/                     DON'T TOUCH   code and files the system creates
     ├── compose.yaml              InfluxDB + Grafana services
-    ├── reader/                   reader.py, reader_manager.py, pm1xx.py, actions.py, Dockerfile, requirements
+    ├── reader/                   reader.py, reader_manager.py, pm1xx.py, actions.py, slots.py, Dockerfile, requirements
     │   └── bin/                  optional packaged macOS/Windows programs
     ├── grafana/
     │   ├── provisioning/         datasource + dashboard-folder registration

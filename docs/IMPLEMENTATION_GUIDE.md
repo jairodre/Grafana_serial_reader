@@ -364,7 +364,7 @@ lab-dashboard/
 │
 └── app/                     DON'T TOUCH   code and files the system creates
     ├── compose.yaml              InfluxDB + Grafana services
-    ├── reader/                   reader.py, reader_manager.py, pm1xx.py, Dockerfile, requirements
+    ├── reader/                   reader.py, reader_manager.py, pm1xx.py, actions.py, slots.py, Dockerfile, requirements
     │   └── bin/                  optional packaged macOS/Windows programs
     ├── grafana/
     │   ├── provisioning/         datasource + dashboard-folder registration
@@ -603,7 +603,7 @@ The reader has project-specific Python code and packages. Its Dockerfile says:
 FROM python:3.12-slim
 COPY requirements.txt ./
 RUN python -m pip install --no-cache-dir --requirement requirements.txt
-COPY reader.py reader_manager.py pm1xx.py actions.py ./
+COPY reader.py reader_manager.py pm1xx.py actions.py slots.py ./
 ```
 
 It starts from a small Python image, installs the packages in `app/reader/requirements.txt`, and copies the two Python programs. `dashboard.sh` builds it as:
@@ -664,8 +664,9 @@ These values apply to every reader unless a reader overrides them. They prevent 
 | `outputs` | Local formats: `[csv]`, `[root]`, or `[csv, root]` |
 | `measurement` | InfluxDB measurement name used for all points from this reader unless overridden |
 | `root_batch_size` | Number of rows accumulated before writing a ROOT batch; 64 balances small memory use and file efficiency |
-| `csv_rotate_hours` | Create a new CSV after this many hours; `0` disables CSV rotation |
-| `root_rotate_hours` | Create a new ROOT after this many hours; `0` disables ROOT rotation |
+| `csv_rotate_hours` | Length of the CSV slots, counted from 00:00 on the 1st of each month; `0` = one CSV per month |
+| `root_rotate_hours` | Length of the ROOT slots, the same way; `0` = one ROOT file per month |
+| `file_slots` | `true` (default): fixed calendar slots, CSV appended across restarts, ROOT pieces merged at the end of each slot. `false`: new files at every start, rotated after that many hours of running |
 | `device_reset_seconds` | Wait after opening the serial port, then discard startup text; many Arduino boards reset when their USB port opens |
 
 ### One `reader` means one physical serial stream
@@ -2074,6 +2075,8 @@ The Python code is split by responsibility rather than by sensor type:
 reader_manager.py     reads/validates readers.yaml and supervises readers
 reader.py             owns one serial port or power meter, reads values, writes outputs
 pm1xx.py              talks to Thorlabs power meters (used by reader.py)
+actions.py            guards and their actions (used by reader.py and reader_manager.py)
+slots.py              file slots and the ROOT merge (used by reader.py)
 ```
 
 This is why adding a new sensor does not require a new Python file. The manager starts one copy of `reader.py` for each enabled top-level reader and passes arguments such as `--serial /dev/ttyACM0 --reader rtd`.
@@ -2197,14 +2200,15 @@ This version does not replay old database writes from CSV/ROOT automatically. Th
 | `configured_sample_line` | Retrieves only the reader’s self-test sample; live acquisition never calls it for input. |
 | `validate_basename` | Keeps generated file paths inside the intended data directories. |
 | `utc_stamp` | Creates UTC filename timestamps. |
-| `CsvSink` | Opens a timestamped CSV, writes header/rows, flushes each row, and closes safely. |
+| `CsvSink` | Opens a timestamped CSV, writes header/rows, flushes each row, and closes safely (`file_slots: false`). |
+| `SlotCsvSink`, `repair_last_line`, `lock_exclusive` | The CSV of one slot: appended only when the header is identical (else `_2`, `_3`, …), an incomplete last line cut off first, and an exclusive lock against a second writer. |
 | `RootSink` | Defines a TTree schema, buffers typed NumPy arrays, extends the tree by batches, flushes, and closes. |
 | `InfluxSink` | Owns the bounded queue, Influx client, writer thread, point creation (only `plot: true` channels), error reporting, drain, and close. |
 | `looks_like_status_message` | Distinguishes normal device text/status output from a numeric record. |
 | `validate_environment` | Requires Influx URL/org/bucket/token before live acquisition starts. |
 | `parse_outputs` | Turns `csv`, `root`, or `csv,root` CLI text into a validated set. |
 | `resolve_rotation_hours` | Uses independent rotations while supporting the old shared `--rotate-hours` fallback. |
-| `Outputs` | Opens the selected CSV/ROOT files plus InfluxDB, rotates them, and for power meters writes `<file>_metadata.csv` and adds `reconnected_utc` lines. |
+| `Outputs` | Opens the selected CSV/ROOT files plus InfluxDB and for power meters writes `<file>_metadata.csv` and adds `reconnected_utc` lines. With file slots it switches files by each row's time stamp (never backwards), writes ROOT pieces into `data/root/<day>/`, and runs the merge of ended slots in a background thread that `close()` stops within about 3 s. Without, it rotates by elapsed time. |
 | `run_reader` | Serial reconnect/read/parse/timestamp/write/status loop; hands readers with a `pm1xx:` block to `run_power_meter_reader`. |
 | `run_power_meter_reader` | Connects to the meter, opens the outputs with its metadata, polls the fields at `sample_rate_hz`, and reconnects after USB errors. |
 | `pm1xx.py` | Meter discovery and selection (`auto`, serial, VISA resource), wavelength/bandwidth setup with read-back, `MEAS:POW?`/`MEAS:TEMP?`, and `SimulatedResourceManager` for tests. |
@@ -2213,6 +2217,20 @@ This version does not replay old database writes from CSV/ROOT automatically. Th
 | `apply_timezone`, `set_display_timezone`, `local_time`, `file_stamp` | The reader's `timezone`: local times for file names, `timestamp_local`, metadata, logs, and guard events. |
 | `DailyLog`, `TeeStream`, `start_log_files`, `stop_log_files` | The per-reader daily log file in `data/logs`: rotation by UTC date, deletion after `log_days`, daily `log_max_mb` cap, and console streams restored on exit. |
 | `main` | Installs signal handlers, chooses self-test/live mode, starts the log file for live mode, reports fatal errors (also into the log file), and returns exit status. |
+
+### `slots.py`: file slots and the ROOT merge
+
+`slots.py` is imported by the reader (copied into the image by the Dockerfile,
+`--hidden-import slots` in the packaged Mac/Windows reader).
+
+| Name | Role |
+|---|---|
+| `slot_for(moment, hours, tz)` | The `Slot` of a time stamp: local wall clock, anchored at 00:00 on the 1st, `start + k × length`, the last slot cut at the next 1st; `hours = 0` is the whole month. Start and end are converted to UTC with the time zone, so daylight-saving days are 23 or 25 hours long. |
+| `fits_evenly` | Whether boundaries fall at the same times every day (`validate` warns otherwise, through `slot_warnings` in the manager). |
+| `piece_path`, `parse_piece`, `find_pieces` | ROOT piece names: `data/root/<day>/<basename>_slot<label>+<span>_<stamp>.root`. The span (`96h`, `month`) is stored so a piece is merged by the length it was written with. |
+| `closed_slots` | Pieces whose slot has ended (by the writer's clock), without the open piece. |
+| `merge_slot` | Leftover pieces already listed in a merged file are removed (stop after the rename); readable pieces are grouped by branch signature; each group is copied in chunks of `MERGE_STEP_ENTRIES` into `<target>.root.merging` (the stop event is checked at every chunk), read back (entries, branch names, time order), renamed with `os.replace`, and only then are its pieces and empty day folders deleted. Unreadable pieces are kept. |
+| `remove_stale_temporaries` | At start: deletes this reader's own `*.root.merging` files left by a stop or power cut. |
 
 ### `actions.py`: guards and actions
 
@@ -2788,7 +2806,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY requirements.txt ./
 RUN python -m pip install --no-cache-dir --requirement requirements.txt
-COPY reader.py reader_manager.py pm1xx.py actions.py ./
+COPY reader.py reader_manager.py pm1xx.py actions.py slots.py ./
 ```
 
 `FROM` chooses a compact Linux Python base. `ENV` disables `.pyc` files and makes log output immediately visible to Docker. `WORKDIR` makes `/app` the default directory. `COPY` copies files into the image; `RUN` happens during image build, not every reading. The final `CMD` only provides a harmless default; Compose/manager supplies the actual reader command.

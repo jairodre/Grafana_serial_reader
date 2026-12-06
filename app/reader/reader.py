@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import io
 import json
 import math
 import os
@@ -110,6 +111,16 @@ def load_pm1xx() -> Any:
     import pm1xx
 
     return pm1xx
+
+
+def load_slots() -> Any:
+    """Import the file-slot module that sits next to this file."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import slots
+
+    return slots
 
 
 def load_actions() -> Any:
@@ -476,6 +487,104 @@ class CsvSink:
         self._stream.close()
 
 
+def csv_header(channels: Sequence[Channel]) -> list[str]:
+    return (["timestamp_utc", "timestamp_ns"] + (["timestamp_local"] if DISPLAY_TZ is not None else [])
+            + [channel.display_name for channel in channels])
+
+
+def csv_line(cells: Sequence[Any]) -> str:
+    """One CSV line exactly as csv.writer writes it, without the line ending."""
+    buffer = io.StringIO()
+    csv.writer(buffer).writerow(cells)
+    return buffer.getvalue().rstrip("\r\n")
+
+
+def lock_exclusive(stream: Any, path: Path) -> None:
+    """Stop when another process already writes this file (two writers would mix rows)."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            position = stream.tell()
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            stream.seek(position)
+        else:
+            import fcntl
+
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        stream.close()
+        raise RuntimeError(
+            f"{path} is already being written by another reader process; stop the other one "
+            "(for example a reader started by hand next to the running dashboard)"
+        ) from None
+
+
+def repair_last_line(path: Path) -> int:
+    """Cut off an incomplete last line (crash or power cut while writing). Returns bytes removed."""
+    size = path.stat().st_size
+    if size == 0:
+        return 0
+    with path.open("rb") as stream:
+        stream.seek(max(0, size - 65536))
+        tail = stream.read()
+    if tail.endswith(b"\n"):
+        return 0
+    cut = tail.rfind(b"\n")
+    keep = (size - len(tail) + cut + 1) if cut >= 0 else 0
+    os.truncate(path, keep)
+    return size - keep
+
+
+class SlotCsvSink:
+    """CSV file of one fixed slot: <basename>_<slot>.csv, appended to across restarts.
+
+    An existing file is used only when its header is exactly the same (same fields,
+    same timestamp columns); otherwise <basename>_<slot>_2.csv and so on. An
+    incomplete last line is removed before appending, and the file is locked so a
+    second process cannot write into it at the same time.
+    """
+
+    def __init__(self, directory: Path, basename: str, channels: Sequence[Channel], label: str) -> None:
+        directory.mkdir(parents=True, exist_ok=True)
+        self.local = DISPLAY_TZ is not None
+        header = csv_line(csv_header(channels))
+        self.appended = False
+        self.repaired = 0
+        number = 1
+        while True:
+            name = f"{basename}_{label}.csv" if number == 1 else f"{basename}_{label}_{number}.csv"
+            path = directory / name
+            if not path.exists():
+                stream = path.open("x", newline="", encoding="utf-8")
+                lock_exclusive(stream, path)
+                stream.write(header + "\r\n")
+                stream.flush()
+                break
+            with path.open("r", newline="", encoding="utf-8") as existing:
+                first = existing.readline().rstrip("\r\n")
+            if first == header:
+                stream = path.open("a", newline="", encoding="utf-8")
+                lock_exclusive(stream, path)
+                self.repaired = repair_last_line(path)
+                self.appended = True
+                break
+            number += 1
+        self.path = path
+        self._stream = stream
+        self._writer = csv.writer(self._stream)
+
+    def write(self, timestamp: datetime, values: Sequence[int | float]) -> None:
+        timestamp_ns = int(timestamp.timestamp() * 1_000_000_000)
+        local = [local_time(timestamp).isoformat()] if self.local else []
+        self._writer.writerow([timestamp.isoformat(), timestamp_ns, *local, *values])
+        self._stream.flush()
+
+    def close(self) -> None:
+        self._stream.close()
+
+
 class RootSink:
     """Write one wide TTree entry per valid serial line."""
 
@@ -487,11 +596,13 @@ class RootSink:
         batch_size: int = 64,
         session_stamp: str | None = None,
         extra_metadata: dict[str, str] | None = None,
+        path: Path | None = None,
+        slot_info: dict[str, str] | None = None,
     ) -> None:
         if batch_size < 1:
             raise ValueError("ROOT batch size must be at least 1")
-        directory.mkdir(parents=True, exist_ok=True)
-        self.path = directory / f"{basename}_{session_stamp or utc_stamp()}.root"
+        self.path = path or directory / f"{basename}_{session_stamp or utc_stamp()}.root"
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         self.channels = list(channels)
         self.batch_size = batch_size
         self._buffer: dict[str, list[int | float]] = {"timestamp_ns": []}
@@ -519,6 +630,7 @@ class RootSink:
                     for channel in self.channels
                 ],
                 **({"instrument": extra_metadata} if extra_metadata else {}),
+                **({"slot": slot_info} if slot_info else {}),
             },
             indent=2,
         )
@@ -712,9 +824,22 @@ def resolve_rotation_hours(args: argparse.Namespace) -> tuple[float, float]:
     return csv_hours, root_hours
 
 
-def write_metadata_file(data_path: Path, metadata: dict[str, str]) -> Path:
-    """Write <data file stem>_metadata.csv next to a data file (key,value rows)."""
+def write_metadata_file(data_path: Path, metadata: dict[str, str], append_run: bool = False) -> Path:
+    """Write <data file stem>_metadata.csv next to a data file (key,value rows).
+
+    With `append_run` (file slots), a file that already exists gets one more block
+    for this run, so the settings of earlier runs in the same slot are kept."""
     path = data_path.with_name(f"{data_path.stem}_metadata.csv")
+    if append_run and path.exists():
+        started = datetime.now(timezone.utc)
+        with path.open("a", newline="", encoding="utf-8") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["run_started_utc", started.isoformat()])
+            if DISPLAY_TZ is not None:
+                writer.writerow(["run_started_local", local_time(started).isoformat()])
+            for key, value in metadata.items():
+                writer.writerow([key, value])
+        return path
     with path.open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
         writer.writerow(["key", "value"])
@@ -740,6 +865,18 @@ class Outputs:
     When `metadata` is given (power-meter readers), every new data file gets a
     <file>_metadata.csv next to it: beside the CSV file, or beside the ROOT file
     when CSV is not selected. ROOT files also carry it inside their metadata.
+
+    With `file_slots` (the default for readers), files follow fixed slots of the
+    local calendar instead of the start time of each run:
+      * slots start at 00:00 on the 1st of each month and last the rotation hours
+        (0 = one slot per month); the last slot of a month ends on the next 1st;
+      * every row goes to the slot of its own timestamp;
+      * CSV: one file per slot, <basename>_<slot>.csv, appended to across restarts;
+      * ROOT: never appended; every run writes a piece into data/root/<day>/, and the
+        pieces of an ended slot are merged in the background into
+        data/root/<basename>_<slot>.root, then deleted (only after a read-back check).
+    `file_slots=False` keeps the older behaviour: new files at every start, rotated
+    by elapsed run time.
     """
 
     def __init__(
@@ -754,6 +891,10 @@ class Outputs:
         root_rotate_hours: float,
         influx_sink: "InfluxSink | None",
         metadata: dict[str, str] | None = None,
+        file_slots: bool = False,
+        now: datetime | None = None,
+        merge: bool = True,
+        clock: Any = None,
     ) -> None:
         self.data_dir = data_dir
         self.basename = basename
@@ -765,37 +906,141 @@ class Outputs:
         self.influx_sink = influx_sink
         self.metadata = metadata
         self.metadata_path: Path | None = None
-        self.csv_sink: CsvSink | None = None
+        self.csv_sink: CsvSink | SlotCsvSink | None = None
         self.root_sink: RootSink | None = None
+        self.file_slots = file_slots
+        self.slots = load_slots() if file_slots else None
+        self.csv_slot: Any = None
+        self.root_slot: Any = None
+        self._backwards_warned = False
+        self._merge_enabled = merge
+        self._merge_stop = threading.Event()
+        self._merge_wake = threading.Event()
+        self._merge_lock = threading.Lock()
+        self._merge_thread: threading.Thread | None = None
+        self._clock = clock or (lambda: datetime.now(timezone.utc))   # tests pass a simulated clock
+        start = now or self._clock()
         try:
             if "csv" in self.outputs:
-                self.csv_sink = self._open_csv()
+                self.csv_sink = self._open_csv(start)
             if "root" in self.outputs:
-                self.root_sink = self._open_root()
+                self.root_sink = self._open_root(start)
         except Exception:
             self.close()
             raise
-        now = time.monotonic()
-        self.csv_next = now + csv_rotate_hours * 3600 if self.csv_sink and csv_rotate_hours > 0 else None
-        self.root_next = now + root_rotate_hours * 3600 if self.root_sink and root_rotate_hours > 0 else None
+        mono = time.monotonic()
+        self.csv_next = (mono + csv_rotate_hours * 3600
+                         if self.csv_sink and csv_rotate_hours > 0 and not file_slots else None)
+        self.root_next = (mono + root_rotate_hours * 3600
+                          if self.root_sink and root_rotate_hours > 0 and not file_slots else None)
+        if self.file_slots and self.root_sink is not None:
+            self._request_merge()
 
-    def _open_csv(self) -> CsvSink:
-        sink = CsvSink(self.data_dir / "csv", self.basename, self.channels)
+    # -- opening files -------------------------------------------------------
+
+    def _open_csv(self, moment: datetime | None = None) -> CsvSink | SlotCsvSink:
+        if not self.file_slots:
+            sink: CsvSink | SlotCsvSink = CsvSink(self.data_dir / "csv", self.basename, self.channels)
+            if self.metadata is not None:
+                self.metadata_path = write_metadata_file(sink.path, self.metadata)
+            return sink
+        self.csv_slot = self.slots.slot_for(moment, self.csv_rotate_hours, DISPLAY_TZ)
+        sink = SlotCsvSink(self.data_dir / "csv", self.basename, self.channels, self.csv_slot.label)
+        if sink.repaired:
+            print(f"[FILES] {sink.path.name}: removed an incomplete last line ({sink.repaired} bytes, "
+                  "left by a crash or power cut)", flush=True)
         if self.metadata is not None:
-            self.metadata_path = write_metadata_file(sink.path, self.metadata)
+            self.metadata_path = write_metadata_file(sink.path, self.metadata, append_run=True)
         return sink
 
-    def _open_root(self) -> RootSink:
+    def _slot_info(self, slot: Any) -> dict[str, str]:
+        return {
+            "label": slot.label,
+            "span": slot.span,
+            "start_local": slot.start_wall.isoformat(),
+            "end_local": slot.end_wall.isoformat(),
+            "start_utc": slot.start_utc.isoformat(),
+            "end_utc": slot.end_utc.isoformat(),
+            "timezone": DISPLAY_TZ_NAME or "UTC",
+        }
+
+    def _open_root(self, moment: datetime | None = None) -> RootSink:
+        if not self.file_slots:
+            sink = RootSink(
+                self.data_dir / "root",
+                self.basename,
+                self.channels,
+                batch_size=self.root_batch_size,
+                extra_metadata=self.metadata,
+            )
+            if self.metadata is not None and "csv" not in self.outputs:
+                self.metadata_path = write_metadata_file(sink.path, self.metadata)
+            return sink
+        moment = moment or datetime.now(timezone.utc)
+        self.root_slot = self.slots.slot_for(moment, self.root_rotate_hours, DISPLAY_TZ)
+        day = self.slots.wall_time(moment, DISPLAY_TZ).strftime("%Y-%m-%d")
+        root_dir = self.data_dir / "root"
+        path = self.slots.piece_path(root_dir, self.basename, self.root_slot, file_stamp(moment), day)
+        while path.exists():   # two pieces in the same microsecond: never overwrite
+            path = path.with_name(path.stem + "x.root")
         sink = RootSink(
-            self.data_dir / "root",
+            root_dir,
             self.basename,
             self.channels,
             batch_size=self.root_batch_size,
             extra_metadata=self.metadata,
+            path=path,
+            slot_info=self._slot_info(self.root_slot),
         )
         if self.metadata is not None and "csv" not in self.outputs:
-            self.metadata_path = write_metadata_file(sink.path, self.metadata)
+            merged_name = root_dir / f"{self.basename}_{self.root_slot.label}.root"
+            self.metadata_path = write_metadata_file(merged_name, self.metadata, append_run=True)
         return sink
+
+    # -- background merge ----------------------------------------------------
+
+    def _request_merge(self) -> None:
+        if not self._merge_enabled:
+            return
+        with self._merge_lock:
+            self._merge_wake.set()
+            if self._merge_thread is None or not self._merge_thread.is_alive():
+                self._merge_thread = threading.Thread(target=self._merge_loop, name="root-merge", daemon=True)
+                self._merge_thread.start()
+
+    def _merge_loop(self) -> None:
+        root_dir = self.data_dir / "root"
+        first = True
+        while not self._merge_stop.is_set():
+            with self._merge_lock:
+                if not self._merge_wake.is_set():
+                    return
+                self._merge_wake.clear()
+                open_piece = [self.root_sink.path] if self.root_sink is not None else []
+            try:
+                if first:
+                    for path in self.slots.remove_stale_temporaries(root_dir, self.basename):
+                        print(f"[FILES] removed {path.name}, left by a merge that was interrupted", flush=True)
+                    first = False
+                now_wall = self.slots.wall_time(self._clock(), DISPLAY_TZ)
+                self.slots.merge_closed_slots(
+                    root_dir, self.basename, now_wall, open_piece, self._merge_stop,
+                    lambda text: print(text, flush=True),
+                )
+            except self.slots.MergeAborted:
+                print("[FILES] merge stopped by shutdown; the pieces stay and are merged at the next start",
+                      flush=True)
+                return
+            except Exception as error:  # never let a merge problem stop data taking
+                print(f"[FILES] merge problem: {error}; the pieces stay and are retried later", flush=True)
+
+    def wait_for_merge(self, timeout: float | None = None) -> None:
+        """Tests and tools: wait until the background merge has finished."""
+        thread = self._merge_thread
+        if thread is not None:
+            thread.join(timeout)
+
+    # -- writing -------------------------------------------------------------
 
     def note(self, key: str, value: str) -> None:
         """Add one line (such as reconnected_utc) to the current metadata file."""
@@ -805,30 +1050,72 @@ class Outputs:
     def describe(self) -> None:
         print(f"  Saved files: {','.join(sorted(self.outputs))}")
         if self.csv_sink:
-            print(f"  CSV:         {self.csv_sink.path}")
+            extra = " (appending)" if getattr(self.csv_sink, "appended", False) else ""
+            print(f"  CSV:         {self.csv_sink.path}{extra}")
         if self.root_sink:
             print(f"  ROOT:        {self.root_sink.path}")
         if self.metadata_path:
             print(f"  Metadata:    {self.metadata_path}")
+        if self.file_slots:
+            zone = DISPLAY_TZ_NAME or "UTC"
+            for name, slot, hours in (("CSV", self.csv_slot, self.csv_rotate_hours),
+                                      ("ROOT", self.root_slot, self.root_rotate_hours)):
+                if slot is None:
+                    continue
+                length = "one per month" if hours == 0 else f"{hours:g} h"
+                print(f"  {name + ' slots:':<13}{length} from the 1st 00:00 ({zone}); "
+                      f"this one {slot.start_wall:%Y-%m-%d %H:%M} to {slot.end_wall:%Y-%m-%d %H:%M}")
+            if self.root_sink:
+                print(f"  ROOT pieces are merged into {self.data_dir / 'root'}/{self.basename}_<slot>.root "
+                      "when their slot ends")
+            return
         if self.csv_sink:
             print("  CSV rotation: " + ("disabled" if self.csv_rotate_hours == 0 else f"{self.csv_rotate_hours:g} h"))
         if self.root_sink:
             print("  ROOT rotation: " + ("disabled" if self.root_rotate_hours == 0 else f"{self.root_rotate_hours:g} h"))
 
+    def _check_slots(self, timestamp: datetime) -> None:
+        for kind in ("csv", "root"):
+            slot = self.csv_slot if kind == "csv" else self.root_slot
+            sink = self.csv_sink if kind == "csv" else self.root_sink
+            if slot is None or sink is None or slot.contains(timestamp):
+                continue
+            if timestamp < slot.start_utc:
+                if not self._backwards_warned:
+                    print(f"[FILES] the clock went back before the current slot ({slot.label}); rows stay in "
+                          "the current files", flush=True)
+                    self._backwards_warned = True
+                continue
+            if kind == "csv":
+                sink.close()
+                self.csv_sink = None
+                self.csv_sink = self._open_csv(timestamp)
+                print(f"[FILES] new CSV slot {self.csv_slot.label}: {self.csv_sink.path}", flush=True)
+            else:
+                with self._merge_lock:
+                    sink.close()
+                    self.root_sink = None
+                    self.root_sink = self._open_root(timestamp)
+                print(f"[FILES] new ROOT slot {self.root_slot.label}: {self.root_sink.path}", flush=True)
+                self._request_merge()
+
     def write(self, timestamp: datetime, values: Sequence[int | float]) -> None:
-        now = time.monotonic()
-        if self.csv_sink is not None and self.csv_next is not None and now >= self.csv_next:
-            self.csv_sink.close()
-            self.csv_sink = None
-            self.csv_sink = self._open_csv()
-            self.csv_next = now + self.csv_rotate_hours * 3600
-            print(f"Rotated CSV:  {self.csv_sink.path}", flush=True)
-        if self.root_sink is not None and self.root_next is not None and now >= self.root_next:
-            self.root_sink.close()
-            self.root_sink = None
-            self.root_sink = self._open_root()
-            self.root_next = now + self.root_rotate_hours * 3600
-            print(f"Rotated ROOT: {self.root_sink.path}", flush=True)
+        if self.file_slots:
+            self._check_slots(timestamp)
+        else:
+            now = time.monotonic()
+            if self.csv_sink is not None and self.csv_next is not None and now >= self.csv_next:
+                self.csv_sink.close()
+                self.csv_sink = None
+                self.csv_sink = self._open_csv()
+                self.csv_next = now + self.csv_rotate_hours * 3600
+                print(f"Rotated CSV:  {self.csv_sink.path}", flush=True)
+            if self.root_sink is not None and self.root_next is not None and now >= self.root_next:
+                self.root_sink.close()
+                self.root_sink = None
+                self.root_sink = self._open_root()
+                self.root_next = now + self.root_rotate_hours * 3600
+                print(f"Rotated ROOT: {self.root_sink.path}", flush=True)
         if self.csv_sink:
             self.csv_sink.write(timestamp, values)
         if self.root_sink:
@@ -836,7 +1123,12 @@ class Outputs:
         if self.influx_sink:
             self.influx_sink.write(timestamp, values)
 
-    def close(self) -> None:
+    def close(self, merge_wait: float = 3.0) -> None:
+        # A merge in progress is aborted quickly: its pieces stay and are merged at the next start.
+        self._merge_stop.set()
+        thread = self._merge_thread
+        if thread is not None and thread.is_alive():
+            thread.join(merge_wait)
         try:
             if self.root_sink:
                 self.root_sink.close()
@@ -883,6 +1175,7 @@ def run_reader(args: argparse.Namespace) -> int:
         csv_rotate_hours=csv_rotate_hours,
         root_rotate_hours=root_rotate_hours,
         influx_sink=influx_sink,
+        file_slots=not args.no_file_slots,
     )
 
     print("Serial sensor reader")
@@ -1048,6 +1341,7 @@ def run_power_meter_reader(args: argparse.Namespace, config: dict[str, Any]) -> 
                         csv_rotate_hours=csv_rotate_hours,
                         root_rotate_hours=root_rotate_hours,
                         influx_sink=influx_sink,
+                        file_slots=not args.no_file_slots,
                         metadata=metadata,
                     )
                     files.describe()
@@ -1386,6 +1680,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Legacy shared CSV/ROOT rotation fallback; 0 disables",
+    )
+    parser.add_argument(
+        "--no-file-slots",
+        action="store_true",
+        help="Older file naming: new CSV/ROOT files at every start, rotated by run time "
+        "(default: fixed calendar slots from the 1st of each month; CSV appended, ROOT pieces merged)",
     )
     parser.add_argument("--influx-queue-size", type=int, default=1000)
     parser.add_argument("--reconnect-seconds", type=float, default=3.0)

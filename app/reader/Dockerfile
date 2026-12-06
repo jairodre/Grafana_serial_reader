@@ -6,5 +6,5 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 COPY requirements.txt ./
 RUN python -m pip install --no-cache-dir --requirement requirements.txt
-COPY reader.py reader_manager.py pm1xx.py actions.py ./
+COPY reader.py reader_manager.py pm1xx.py actions.py slots.py ./
 CMD ["python", "/app/reader.py", "--help"]

@@ -43,6 +43,7 @@ class ReaderSpec:
     log_days: int = 30            # daily log files in data/logs kept this many days (0 = none)
     log_max_mb: float = 50.0      # at most this much log text per reader and day
     uses_commands: bool = False   # one of its guards runs a command action (needs scripts/)
+    file_slots: bool = True       # fixed calendar slots from the 1st of the month (False = older naming)
 
     @property
     def slug(self) -> str:
@@ -302,6 +303,35 @@ def parse_log_days(value: Any, reader_name: str) -> int:
     return value
 
 
+def parse_file_slots(value: Any, reader_name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"Reader '{reader_name}' file_slots must be true or false "
+                         "(true = fixed calendar slots, false = new files at every start)")
+    return value
+
+
+def slot_length_fits(hours: float) -> bool:
+    """True when slot boundaries fall at the same clock times every day (0 = monthly)."""
+    if hours <= 0 or hours % 24 == 0:
+        return True
+    return hours < 24 and (24 / hours).is_integer()
+
+
+def slot_warnings(spec: "ReaderSpec") -> list[str]:
+    if not spec.file_slots:
+        return []
+    warnings = []
+    for kind, hours in (("csv", spec.csv_rotate_hours), ("root", spec.root_rotate_hours)):
+        if kind not in spec.outputs or slot_length_fits(hours):
+            continue
+        warnings.append(
+            f"WARNING {spec.name}: {kind}_rotate_hours {hours:g} does not divide a day evenly, so slot "
+            "boundaries move from day to day (they still restart on the 1st of each month). "
+            "Lengths such as 6, 12, 24, 48 or 96 h, or 0 (one file per month), give the same times every day."
+        )
+    return warnings
+
+
 def parse_log_max_mb(value: Any, reader_name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= 10000:
         raise ValueError(f"Reader '{reader_name}' log_max_mb must be a number above 0 (MB per day)")
@@ -370,6 +400,7 @@ def load_specs(
             timezone=check_timezone(merged.get("timezone"), str(name)),
             log_days=parse_log_days(merged.get("log_days", 30), str(name)),
             log_max_mb=parse_log_max_mb(merged.get("log_max_mb", 50), str(name)),
+            file_slots=parse_file_slots(merged.get("file_slots", True), str(name)),
             has_guards=bool(guards),
             uses_commands=any(a.type_name == "command" for g in guards for a in g.actions),
         )
@@ -476,6 +507,7 @@ def reader_arguments(
         "--root-rotate-hours", str(spec.root_rotate_hours),
         "--device-reset-seconds", str(spec.device_reset_seconds),
         *log_arguments(spec, str((project_root / "data" / "logs").resolve())),
+        *([] if spec.file_slots else ["--no-file-slots"]),
     ]
     if stop_file is not None:
         arguments += ["--stop-file", str(stop_file)]
@@ -679,12 +711,13 @@ BUILTIN_DEFAULTS: dict[str, Any] = {
     "measurement": "arduino_data",
     "log_days": 30,
     "log_max_mb": 50,
+    "file_slots": True,
 }
 # Order of reader settings when configure writes readers.yaml; sensors always last.
 READER_KEY_ORDER = (
     "enabled", "port", "baudrate", "output_basename", "setup", "dashboard", "measurement",
     "sample_line", "delimiter", "pm1xx", "outputs", "csv_rotate_hours", "root_rotate_hours",
-    "root_batch_size", "device_reset_seconds", "timezone", "log_days", "log_max_mb",
+    "root_batch_size", "device_reset_seconds", "timezone", "log_days", "log_max_mb", "file_slots",
 )
 SERIAL_ONLY_KEYS = ("sample_line", "delimiter", "baudrate", "device_reset_seconds")
 
@@ -969,6 +1002,7 @@ def compose_overlay(specs: list[ReaderSpec]) -> str:
                 "--root-rotate-hours", str(spec.root_rotate_hours),
                 "--device-reset-seconds", str(spec.device_reset_seconds),
                 *log_arguments(spec, "/app/data/logs"),
+                *([] if spec.file_slots else ["--no-file-slots"]),
                 *(["--project-root", "/app"] if spec.has_guards else []),
             ],
             "depends_on": {"influxdb": {"condition": "service_healthy"}},
@@ -1861,6 +1895,8 @@ def main() -> int:
                     else f"{spec.port} @ {spec.baudrate}"
                 )
                 print(f"OK {spec.name}: {where}, outputs={','.join(spec.outputs)}")
+                for warning in slot_warnings(spec):
+                    print(warning)
             # Builds every dashboard, so layout mistakes show up here, not at start.
             boards = build_dashboards(config_path)
             settings = dashboard_settings(read_yaml(config_path))

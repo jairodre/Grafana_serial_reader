@@ -780,6 +780,37 @@ class ReaderManagerTests(unittest.TestCase):
 
     # ---- logs ---------------------------------------------------------------
 
+    def test_file_slots_setting(self) -> None:
+        config = {
+            "defaults": {"csv_rotate_hours": 36, "root_rotate_hours": 0},
+            "readers": {
+                "a": reader("/dev/ttyACM0"),
+                "b": {**reader("/dev/ttyACM1"), "file_slots": False},
+            },
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "readers.yaml"
+            path.write_text(yaml.safe_dump(config, sort_keys=False))
+            specs = {spec.name: spec for spec in manager.load_specs(path, root)}
+            self.assertEqual([s.file_slots for s in specs.values()], [True, False])
+            self.assertNotIn("--no-file-slots", manager.reader_arguments(specs["a"], root))
+            self.assertIn("--no-file-slots", manager.reader_arguments(specs["b"], root))
+            compose = yaml.safe_load(manager.compose_overlay(list(specs.values())))
+            commands = [service["command"] for service in compose["services"].values()]
+            self.assertEqual(["--no-file-slots" in command for command in commands], [False, True])
+            # 36 h does not divide a day: a warning for CSV; 0 (one per month) is fine.
+            warnings = manager.slot_warnings(specs["a"])
+            self.assertEqual(len(warnings), 1)
+            self.assertIn("csv_rotate_hours 36", warnings[0])
+            self.assertEqual(manager.slot_warnings(specs["b"]), [])   # older naming: no slots
+            for hours in (0, 1, 6, 12, 24, 48, 96):
+                self.assertTrue(manager.slot_length_fits(hours), hours)
+            config["readers"]["a"]["file_slots"] = "yes"
+            path.write_text(yaml.safe_dump(config, sort_keys=False))
+            with self.assertRaisesRegex(ValueError, "file_slots must be true or false"):
+                manager.load_specs(path, root)
+
     def test_log_settings_reach_the_readers(self) -> None:
         config = {
             "defaults": {"log_days": 14},

@@ -659,7 +659,7 @@ class PowerMeterReaderTests(unittest.TestCase):
         self.assertIn("meter_connected_utc,", metadata)
         self.assertEqual(metadata.count("reconnected_utc,"), 1)
         self.assertEqual(len(influx.rows), len(rows) - 1)
-        root_file = next((self.dir / "data" / "root").glob("*.root"))
+        root_file = next((self.dir / "data" / "root").glob("*/*.root"))   # a piece in its day folder
         with uproot.open(root_file) as handle:
             self.assertIn("instrument", str(handle["metadata"]))
 

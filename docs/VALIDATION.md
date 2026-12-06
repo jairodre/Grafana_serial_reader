@@ -62,6 +62,35 @@ generated files in `app/runtime/`; `.gitignore` added; scaffold helpers removed)
 - Not run here: real `docker compose` (path resolution checked against the
   Docker documentation), `dashboard.ps1`, and the packaging scripts.
 
+## 2026-12-06 update: file slots (CSV append, ROOT pieces and merge)
+
+- New `app/reader/slots.py`; `Outputs` in `reader.py` uses it unless
+  `file_slots: false`. Slots start at 00:00 on the 1st of each month in the
+  reader's `timezone`; `0` hours = one slot per month.
+- New `app/tests/test_slots.py` (31 tests, simulated timestamps and clock):
+  slot boundaries, month ends (December, 28- and 29-day February), both daylight
+  saving changes (23- and 25-hour days, the repeated 01:00 hour in one slot),
+  monthly slots, uneven lengths; CSV append across restarts with one header, a
+  torn last line removed, a header change going to `_2.csv`, a second writer
+  refused by the lock; merge read-back, unreadable piece kept, branch change to
+  `_2.root`, empty pieces removed, a stop in the middle (pieces kept, no
+  temporary left), a half-written `.merging` file removed at start (another
+  reader's left alone), a power cut after the rename (leftover pieces removed,
+  nothing merged twice); three restarts in one slot merged into one file at the
+  next slot; rows across a month end; the clock going back; metadata of every
+  run kept; `close()` stopping a waiting merge in under 3 s; `file_slots: false`
+  keeping the older names.
+- Manager test: `file_slots` read from `defaults:`/reader, `--no-file-slots` in
+  the Docker command and host arguments, non-boolean refused, `validate` warning
+  for lengths that do not divide a day.
+- Run of the real reader program with a simulated PM103 (Mountain time): two
+  runs appended to `L3_2026-12-01.csv` (monthly CSV) and left two pieces in
+  `data/root/2026-12-06/`; a run killed with `kill -9` left a readable piece; a
+  torn CSV line was removed at the next start; pieces of an ended slot plus a
+  stale `.merging` file were merged into one file (119 entries = 37 + 37 + 45)
+  at start.
+- Totals: 139 Python tests and the 4 shell tests pass.
+
 ## 2026-12-05 update: `timezone` setting
 
 - `timezone: America/Denver` (defaults or per reader; default UTC) puts the
