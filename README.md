@@ -259,7 +259,7 @@ Dashboards → Serial Sensors
 
 - `data/csv/current_data_<day>.csv` and `data/root/current_data_<day>.root` with
   6 columns (L2 U1 … Vref; `spare` is dropped), one file per day (the default
-  rotation of 24 h), whatever the number of restarts `[7]`;
+  rotation `1d`), whatever the number of restarts `[7]`;
 - `data/csv/scale_data_<day>.csv` with `raw` and `weight`;
 - `data/csv/laser_power_<day>.csv` and `data/root/laser_power_<day>.root` with
   `power` and `temperature`, plus `data/csv/laser_power_<day>_metadata.csv` with
@@ -328,26 +328,38 @@ the panels yourself, see [Arranging a dashboard](#arranging-a-dashboard-dashboar
 for Grafana is always written). `output_basename` is the file-name prefix in
 `data/csv/` and `data/root/`.
 
-**Rotation: fixed slots of the calendar.** `csv_rotate_hours` and
-`root_rotate_hours` (default `24`) cut time into slots that start at 00:00 on the
-1st of each month (in `timezone`, else UTC). With 96 h the slots of a month are
-the 1st–4th, 5th–8th, …, 29th–end; the last slot of a month is shorter, and the
-next month starts fresh on the 1st. `0` = one file per month. Every row goes to
-the slot of its own time stamp, so stops, restarts, and `resetscripts` do not
-create extra files:
+**Rotation: fixed slots of the calendar.** `csv_rotate` and `root_rotate`
+(default `1d`) set the slot length, a whole number with a unit. Slots are on the
+local clock (`timezone`, else UTC). Every row goes to the slot of its own time
+stamp, so stops, restarts, and `resetscripts` do not create extra files:
+
+| Setting | Slots | File names |
+|---|---|---|
+| `12h`, `36h`, `1d`, `4d`, … | from 00:00 on the 1st, one every period; the last one of the month ends on the next 1st, so each month starts fresh | `L3_2026-12-05.csv` (whole days), `L3_2026-12-02T1200.csv` (hours) |
+| `1w`, `2w`, … | from Monday 00:00, running across month ends | `L3_2026-W49.csv` (ISO week of the first Monday) |
+| `month` | the calendar month | `L3_2026-12-01.csv` |
+
+For example `4d` gives Dec 1–4, 5–8, …, 25–28, and then Dec 29–31 (3 days);
+`36h` starts at 00:00 and 12:00 on alternate days. `./dashboard.sh validate`
+shows where the slots of each reader fall this month:
+
+```
+OK laser_power: power meter auto, outputs=csv,root
+   csv 36h: 21 per month from the 1st 00:00: Tue Dec 1 00:00, Wed Dec 2 12:00, Fri Dec 4 00:00, ..., Thu Dec 31 00:00, last one shorter (24h, ends Fri Jan 1 00:00)
+   root 1w: from Monday 00:00: Mon Nov 30 00:00, Mon Dec 7 00:00, Mon Dec 14 00:00, ...
+```
+
+Not accepted: fractions or minutes (`1.5h`, `90m`), `0h`, and other units.
+`csv_rotate_hours: 24` / `root_rotate_hours: 24` from older files still work and
+mean `24h` (`0` = `month`); set either the old or the new form, not both.
+Daylight saving is handled: on the days the clocks change a `1d` slot lasts 23 or
+25 real hours, and the slots stay at the same times on the clock.
 
 | | CSV | ROOT |
 |---|---|---|
 | File | `data/csv/<basename>_<slot>.csv`, e.g. `current_data_2026-12-05.csv` | `data/root/<basename>_<slot>.root` |
 | A restart in the same slot | appends to the same file (one header) | writes a new piece in `data/root/<day>/` (ROOT files are never appended) |
 | When the slot ends | the next row opens the next file | the pieces of the slot are merged into `<basename>_<slot>.root`; the pieces and the empty day folders are deleted only after the merged file was read back and checked |
-
-Slot names are dates (`2026-12-05`) when the length is whole days or a month,
-and date and time (`2026-12-06T1200`) for shorter slots. Lengths that divide a
-day (1, 2, 3, 4, 6, 8, 12, 24 h) or whole days give the same times every day;
-other lengths (such as 10 or 36 h) work, but `./dashboard.sh validate` warns
-because the times shift from day to day. Daylight saving is handled: on the days
-the clocks change, a 24 h slot lasts 23 or 25 real hours.
 
 What protects the data:
 
@@ -368,7 +380,7 @@ What protects the data:
 
 `file_slots: false` (under `defaults:` or on one reader) brings back the older
 naming: new `<basename>_<start time>.csv`/`.root` files at every start, rotated
-after that many hours of running.
+after that much running time (`month` = never).
 
 **Time zone.** By default every date people read is UTC. With
 `timezone: America/Denver` (Mountain time; any name such as `America/Chicago`,
@@ -894,7 +906,7 @@ the merge happens at the next start. The log shows each step
 (`grep FILES data/logs/<reader>_<date>.log`). A piece that stays in a day folder
 was not merged for the reason the log gives; it is still a complete ROOT file.
 
-Changing `csv_rotate_hours` or `root_rotate_hours` takes effect at the next
+Changing `csv_rotate` or `root_rotate` takes effect at the next
 `resetscripts`: the slots are recomputed with the new length (the CSV may
 continue in the same file or start a new one), and ROOT pieces written with the
 old length are still merged by their own length.

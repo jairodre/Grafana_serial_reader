@@ -34,16 +34,17 @@ class ReaderTests(unittest.TestCase):
 
     def test_independent_rotation_defaults_and_legacy_fallback(self) -> None:
         parser = reader.build_parser()
-        defaults = parser.parse_args(["--self-test"])
-        self.assertEqual(reader.resolve_rotation_hours(defaults), (24.0, 24.0))
+        def texts(*argv: str) -> tuple[str, str]:
+            csv_rotate, root_rotate = reader.resolve_rotation(parser.parse_args(["--self-test", *argv]))
+            return csv_rotate.text, root_rotate.text
 
-        independent = parser.parse_args(
-            ["--self-test", "--csv-rotate-hours", "6", "--root-rotate-hours", "48"]
-        )
-        self.assertEqual(reader.resolve_rotation_hours(independent), (6.0, 48.0))
-
-        legacy = parser.parse_args(["--self-test", "--rotate-hours", "8"])
-        self.assertEqual(reader.resolve_rotation_hours(legacy), (8.0, 8.0))
+        self.assertEqual(texts(), ("1d", "1d"))
+        self.assertEqual(texts("--csv-rotate", "36h", "--root-rotate", "1w"), ("36h", "1w"))
+        self.assertEqual(texts("--csv-rotate-hours", "6", "--root-rotate-hours", "0"), ("6h", "month"))
+        self.assertEqual(texts("--rotate-hours", "8"), ("8h", "8h"))
+        self.assertEqual(texts("--rotate-hours", "8", "--csv-rotate", "month"), ("month", "8h"))
+        with self.assertRaisesRegex(ValueError, "not a rotation"):
+            texts("--csv-rotate", "1.5h")
 
     def test_current_rtd_sample(self) -> None:
         values = reader.parse_csv_line(
@@ -667,7 +668,7 @@ class PowerMeterReaderTests(unittest.TestCase):
         channels, _ = reader.load_layout(self.config, "laser")
         files = reader.Outputs(
             data_dir=self.dir, basename="x", channels=channels, outputs={"root"}, root_batch_size=1,
-            csv_rotate_hours=0, root_rotate_hours=0, influx_sink=None, metadata={"meter_serial": "P1"},
+            csv_rotate="month", root_rotate="month", influx_sink=None, metadata={"meter_serial": "P1"},
         )
         files.write(datetime.now(timezone.utc), [0.5, 21.0])
         files.note("reconnected_utc", "later")

@@ -2,12 +2,12 @@
 
 Slots are fixed on the calendar, so a restart never starts a new file:
 
-* every month starts a new slot at 00:00 on the 1st (local time of the reader's
-  `timezone`, else UTC);
-* inside the month, slots are `hours` long, counted on the local wall clock
-  (daylight-saving changes do not shift them); the last slot of a month ends at
-  the end of the month and may be shorter;
-* `hours = 0` means one slot per month.
+* hours and days (`12h`, `36h`, `4d`): every month starts a new slot at 00:00 on
+  the 1st (local time of the reader's `timezone`, else UTC), then one every
+  period; the last slot of a month ends on the next 1st and may be shorter;
+* weeks (`1w`, `2w`): from Monday 00:00, running across month ends;
+* `month`: the calendar month;
+* all counted on the local wall clock, so daylight-saving changes do not shift them.
 
 CSV files are named after their slot and appended to across restarts. ROOT files
 cannot be appended to safely, so every run writes its own *piece* into
@@ -30,22 +30,92 @@ from typing import Any, Callable, Iterable
 
 DAY_FOLDER_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 PIECE_RE = re.compile(
-    r"^(?P<base>.+)_slot(?P<label>\d{4}-\d{2}-\d{2}(?:T\d{4})?)"
-    r"\+(?P<span>\d+(?:\.\d+)?h|month)_(?P<stamp>[0-9]{8}T[0-9]{6}_[0-9]{6}[A-Za-z0-9+-]*)\.root$"
+    r"^(?P<base>.+)_slot(?P<label>\d{4}-\d{2}-\d{2}(?:T\d{4})?|\d{4}-W\d{2})"
+    r"\+(?P<span>\d+(?:\.\d+)?h|\d+[dw]|month)_(?P<stamp>[0-9]{8}T[0-9]{6}_[0-9]{6}[A-Za-z0-9+-]*)\.root$"
 )
 MERGE_STEP_ENTRIES = 100_000   # entries copied per chunk while merging (bounded memory)
 
 
 # ----------------------------------------------------------------------------
-# Slot calculation
+# Rotation periods and slot calculation
 # ----------------------------------------------------------------------------
+
+PERIOD_HELP = ("a whole number with a unit: 12h, 36h, 1d, 4d, 1w, 2w, or month "
+               "(old style: hours as a number, 0 = month)")
+PERIOD_RE = re.compile(r"^\s*(?P<count>\d+)\s*(?P<unit>h|d|w)\s*$", re.IGNORECASE)
+WEEK_EPOCH = datetime(2001, 1, 1)   # a Monday: multi-week slots are counted from here
+DEFAULT_PERIOD = "1d"
+
+
+@dataclass(frozen=True)
+class Period:
+    """A rotation length: `count` hours, days, or weeks, or one calendar month."""
+    unit: str      # "h", "d", "w", or "month"
+    count: int = 1
+
+    @property
+    def text(self) -> str:
+        return "month" if self.unit == "month" else f"{self.count}{self.unit}"
+
+    @property
+    def hours(self) -> int:
+        """Length in hours; 0 for month. Used by `file_slots: false` (elapsed-time rotation)."""
+        return {"h": 1, "d": 24, "w": 168}.get(self.unit, 0) * self.count
+
+    @property
+    def key(self) -> tuple[str, int]:
+        """Equal for periods that give the same slots (24h and 1d, 96h and 4d)."""
+        if self.unit in {"h", "d"}:
+            return ("hours", self.hours)
+        return (self.unit, self.count)
+
+    def __str__(self) -> str:
+        return self.text
+
+
+def parse_period(value: Any, setting: str = "rotation") -> Period:
+    """`12h`, `36h`, `2d`, `1w`, `month`; old style numbers are hours (0 = month)."""
+    if isinstance(value, Period):
+        return value
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{setting} {value!r} is not a rotation; use {PERIOD_HELP}")
+    if isinstance(value, (int, float)):
+        if value < 0 or not float(value).is_integer():
+            raise ValueError(f"{setting} {value:g} is not a rotation; use whole hours or {PERIOD_HELP}")
+        return Period("month") if value == 0 else Period("h", int(value))
+    text = str(value).strip().lower()
+    if text in {"month", "1month", "monthly", "0"}:
+        return Period("month")
+    if text.isdigit():
+        return parse_period(int(text), setting)
+    match = PERIOD_RE.match(text)
+    if not match or int(match["count"]) < 1:
+        raise ValueError(f"{setting} '{value}' is not a rotation; use {PERIOD_HELP}")
+    return Period(match["unit"].lower(), int(match["count"]))
+
+
+def rotation_setting(defaults: dict[str, Any], reader: dict[str, Any], kind: str) -> Period:
+    """The CSV or ROOT rotation of a reader: `<kind>_rotate`, or the older
+    `<kind>_rotate_hours` / `rotate_hours`; the reader's own setting wins over `defaults:`."""
+    for where, layer in (("reader", reader), ("defaults", defaults)):
+        new, old = layer.get(f"{kind}_rotate"), layer.get(f"{kind}_rotate_hours")
+        if new is not None and old is not None:
+            raise ValueError(f"{kind}_rotate and {kind}_rotate_hours are both set ({where}); keep {kind}_rotate")
+        if new is not None:
+            return parse_period(new, f"{kind}_rotate")
+        if old is not None:
+            return parse_period(old, f"{kind}_rotate_hours")
+        if layer.get("rotate_hours") is not None:
+            return parse_period(layer["rotate_hours"], "rotate_hours")
+    return parse_period(DEFAULT_PERIOD)
+
 
 @dataclass(frozen=True)
 class Slot:
-    label: str               # 2026-12-05 (whole-day slots) or 2026-12-05T1200
-    span: str                # "96h" or "month": the slot length when it was written
+    label: str               # 2026-12-05, 2026-12-05T1200, or 2026-W49 (weeks)
+    span: str                # the period when it was written: "36h", "4d", "1w", "month"
     start_wall: datetime     # naive local wall-clock time
-    end_wall: datetime       # exclusive; at most the end of the month
+    end_wall: datetime       # exclusive
     start_utc: datetime
     end_utc: datetime
 
@@ -53,8 +123,8 @@ class Slot:
         return self.start_utc <= moment < self.end_utc
 
 
-def span_text(hours: float) -> str:
-    return "month" if hours <= 0 else f"{hours:g}h"
+def span_text(period: Any) -> str:
+    return parse_period(period).text
 
 
 def _month_bounds(wall: datetime) -> tuple[datetime, datetime]:
@@ -63,12 +133,19 @@ def _month_bounds(wall: datetime) -> tuple[datetime, datetime]:
     return start, following
 
 
-def _whole_days(hours: float) -> bool:
-    return hours <= 0 or float(hours) % 24 == 0
+def _label(start_wall: datetime, period: Period) -> str:
+    if period.unit == "w":
+        year, week, _ = start_wall.isocalendar()
+        return f"{year}-W{week:02d}"
+    if period.unit == "h" and period.count % 24 != 0:
+        return start_wall.strftime("%Y-%m-%dT%H%M")
+    return start_wall.strftime("%Y-%m-%d")
 
 
-def _label(start_wall: datetime, hours: float) -> str:
-    return start_wall.strftime("%Y-%m-%d") if _whole_days(hours) else start_wall.strftime("%Y-%m-%dT%H%M")
+def _label_start(label: str) -> datetime:
+    if "-W" in label:
+        return datetime.strptime(label + "-1", "%G-W%V-%u")
+    return datetime.strptime(label, "%Y-%m-%dT%H%M" if "T" in label else "%Y-%m-%d")
 
 
 def wall_to_utc(wall: datetime, tz: Any) -> datetime:
@@ -80,34 +157,76 @@ def wall_time(moment: datetime, tz: Any) -> datetime:
     return moment.astimezone(tz or timezone.utc).replace(tzinfo=None)
 
 
-def slot_for(moment: datetime, hours: float, tz: Any) -> Slot:
-    """The slot that `moment` (timezone-aware) belongs to."""
-    wall = wall_time(moment, tz)
-    month_start, month_end = _month_bounds(wall)
-    if hours <= 0:
-        start, end = month_start, month_end
-    else:
-        step = timedelta(hours=float(hours))
-        start = month_start + ((wall - month_start) // step) * step
-        end = min(start + step, month_end)
-    return Slot(_label(start, hours), span_text(hours), start, end,
+def _slot_end(start_wall: datetime, period: Period) -> datetime:
+    _, month_end = _month_bounds(start_wall)
+    if period.unit == "month":
+        return month_end
+    if period.unit == "w":
+        return start_wall + timedelta(weeks=period.count)   # weeks run across month ends
+    return min(start_wall + timedelta(hours=period.hours), month_end)
+
+
+def _slot_start(wall: datetime, period: Period) -> datetime:
+    month_start, _ = _month_bounds(wall)
+    if period.unit == "month":
+        return month_start
+    if period.unit == "w":
+        step = timedelta(weeks=period.count)
+        return WEEK_EPOCH + ((wall - WEEK_EPOCH) // step) * step
+    step = timedelta(hours=period.hours)
+    return month_start + ((wall - month_start) // step) * step
+
+
+def slot_for(moment: datetime, period: Any, tz: Any) -> Slot:
+    """The slot that `moment` (timezone-aware) belongs to.
+
+    Hours and days: counted from 00:00 on the 1st; the last slot of a month ends on
+    the next 1st. Weeks: from Monday 00:00, across month ends. Month: the calendar month.
+    All on the local wall clock, so daylight-saving changes do not shift the slots."""
+    period = parse_period(period)
+    start = _slot_start(wall_time(moment, tz), period)
+    end = _slot_end(start, period)
+    return Slot(_label(start, period), period.text, start, end,
                 wall_to_utc(start, tz), wall_to_utc(end, tz))
 
 
 def slot_end_wall(label: str, span: str) -> datetime:
     """End (wall clock) of a slot written as `label` + `span`, e.g. from a piece name."""
-    start = datetime.strptime(label, "%Y-%m-%dT%H%M" if "T" in label else "%Y-%m-%d")
-    _, month_end = _month_bounds(start)
-    if span == "month":
-        return month_end
-    return min(start + timedelta(hours=float(span[:-1])), month_end)
+    return _slot_end(_label_start(label), parse_period(span))
 
 
-def fits_evenly(hours: float) -> bool:
-    """True for lengths whose boundaries fall at the same clock times every day."""
-    if hours <= 0 or float(hours) % 24 == 0:
-        return True
-    return 24 % float(hours) == 0 if float(hours) < 24 else False
+def preview(period: Any, now: datetime, tz: Any) -> str:
+    """One line with the slots around now, so people can see where the cuts fall."""
+    period = parse_period(period)
+
+    def short(wall: datetime) -> str:
+        return f"{wall:%a %b} {wall.day} {wall:%H:%M}"
+
+    if period.unit == "month":
+        slot = slot_for(now, period, tz)
+        return f"one per month: {short(slot.start_wall)} to {short(slot.end_wall)}"
+    if period.unit == "w":
+        slot = slot_for(now, period, tz)
+        starts = [slot.start_wall + timedelta(weeks=period.count * k) for k in range(3)]
+        return "from Monday 00:00: " + ", ".join(short(w) for w in starts) + ", ..."
+    month_start, month_end = _month_bounds(wall_time(now, tz))
+    starts = []
+    wall = month_start
+    while wall < month_end:
+        starts.append(wall)
+        wall = _slot_end(wall, period)
+    shown = [short(w) for w in starts[:3]] + (["..."] if len(starts) > 4 else []) + \
+            ([short(starts[-1])] if len(starts) > 3 else [])
+    last = month_end - starts[-1]
+    note = "" if last == timedelta(hours=period.hours) else \
+        f", last one shorter ({last.days * 24 + last.seconds // 3600}h, ends {short(month_end)})"
+    return f"{len(starts)} per month from the 1st 00:00: " + ", ".join(shown) + note
+
+
+def fits_evenly(period: Any) -> bool:
+    """Slot times that are the same every day (whole days, or hours dividing a day)."""
+    period = parse_period(period)
+    return period.unit != "h" or period.count % 24 == 0 or 24 % period.count == 0
 
 
 # ----------------------------------------------------------------------------
@@ -150,15 +269,21 @@ def find_pieces(root_dir: Path, basename: str) -> list[Piece]:
 
 
 def closed_slots(root_dir: Path, basename: str, now_wall: datetime,
-                 open_pieces: Iterable[Path] = ()) -> dict[tuple[str, str], list[Piece]]:
-    """Pieces of slots that have ended, grouped by (label, span); open pieces are never included."""
+                 open_pieces: Iterable[Path] = ()) -> dict[tuple[str, datetime], list[Piece]]:
+    """Pieces of slots that have ended, grouped by (label, end); open pieces are never included.
+
+    Grouping by the end (not the period text) puts `96h` and `4d` pieces of one slot together."""
     excluded = {Path(p).resolve() for p in open_pieces}
-    groups: dict[tuple[str, str], list[Piece]] = {}
+    groups: dict[tuple[str, datetime], list[Piece]] = {}
     for piece in find_pieces(root_dir, basename):
         if piece.path.resolve() in excluded:
             continue
-        if now_wall >= slot_end_wall(piece.label, piece.span):
-            groups.setdefault((piece.label, piece.span), []).append(piece)
+        try:
+            end = slot_end_wall(piece.label, piece.span)
+        except ValueError:
+            continue   # a name this version cannot read: left alone
+        if now_wall >= end:
+            groups.setdefault((piece.label, end), []).append(piece)
     return groups
 
 
@@ -376,10 +501,10 @@ def merge_closed_slots(
     log: Callable[[str], None] = print,
 ) -> list[MergeResult]:
     results = []
-    for (label, span), pieces in sorted(closed_slots(root_dir, basename, now_wall, open_pieces).items()):
+    for (label, _), pieces in sorted(closed_slots(root_dir, basename, now_wall, open_pieces).items()):
         if stop is not None and stop.is_set():
             break
-        result = merge_slot(root_dir, basename, label, span, pieces, stop, log)
+        result = merge_slot(root_dir, basename, label, pieces[0].span, pieces, stop, log)
         for path in result.files:
             log(f"[FILES] merged {result.merged_pieces} ROOT piece(s) of slot {label} into {path} "
                 f"({result.entries} entries)")

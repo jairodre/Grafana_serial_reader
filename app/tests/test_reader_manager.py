@@ -48,8 +48,8 @@ class ReaderManagerTests(unittest.TestCase):
             "defaults": {
                 "baudrate": 115200,
                 "outputs": ["csv", "root"],
-                "csv_rotate_hours": 12,
-                "root_rotate_hours": 48,
+                "csv_rotate": "12h",
+                "root_rotate_hours": 48,   # the older form still works
             },
             "readers": {
                 "rtd": reader("/dev/ttyACM0"),
@@ -72,10 +72,8 @@ class ReaderManagerTests(unittest.TestCase):
         self.assertIn("csv", overlay["services"]["serial-reader-scale"]["command"])
         self.assertIn("root", overlay["services"]["serial-reader-opc4"]["command"])
         self.assertNotIn("--bucket", command)
-        self.assertIn("--csv-rotate-hours", command)
-        self.assertIn("--root-rotate-hours", command)
-        self.assertIn("12.0", command)
-        self.assertIn("48.0", command)
+        self.assertEqual(command[command.index("--csv-rotate") + 1], "12h")
+        self.assertEqual(command[command.index("--root-rotate") + 1], "48h")
         self.assertIn("--reader", command)
         self.assertIn("/app/readers.yaml", command)
 
@@ -95,8 +93,8 @@ class ReaderManagerTests(unittest.TestCase):
         self.assertEqual(outputs_by_name["csv_only"], ("csv",))
         self.assertEqual(outputs_by_name["root_only"], ("root",))
         self.assertEqual(outputs_by_name["both"], ("csv", "root"))
-        self.assertTrue(all(spec.csv_rotate_hours == 24 for spec in specs))
-        self.assertTrue(all(spec.root_rotate_hours == 24 for spec in specs))
+        self.assertTrue(all(spec.csv_rotate == "1d" for spec in specs))
+        self.assertTrue(all(spec.root_rotate == "1d" for spec in specs))
 
     def test_legacy_shared_rotation_remains_a_fallback(self) -> None:
         config = {"defaults": {"rotate_hours": 6}, "readers": {"one": reader("COM5")}}
@@ -104,8 +102,8 @@ class ReaderManagerTests(unittest.TestCase):
             path = Path(temp) / "readers.yaml"
             path.write_text(yaml.safe_dump(config), encoding="utf-8")
             spec = manager.load_specs(path, ROOT)[0]
-        self.assertEqual(spec.csv_rotate_hours, 6)
-        self.assertEqual(spec.root_rotate_hours, 6)
+        self.assertEqual(spec.csv_rotate, "6h")
+        self.assertEqual(spec.root_rotate, "6h")
 
     def test_duplicate_port_is_rejected(self) -> None:
         config = {"readers": {"one": reader("COM5"), "two": reader("COM5")}}
@@ -782,7 +780,7 @@ class ReaderManagerTests(unittest.TestCase):
 
     def test_file_slots_setting(self) -> None:
         config = {
-            "defaults": {"csv_rotate_hours": 36, "root_rotate_hours": 0},
+            "defaults": {"csv_rotate": "36h", "root_rotate_hours": 0},
             "readers": {
                 "a": reader("/dev/ttyACM0"),
                 "b": {**reader("/dev/ttyACM1"), "file_slots": False},
@@ -799,13 +797,23 @@ class ReaderManagerTests(unittest.TestCase):
             compose = yaml.safe_load(manager.compose_overlay(list(specs.values())))
             commands = [service["command"] for service in compose["services"].values()]
             self.assertEqual(["--no-file-slots" in command for command in commands], [False, True])
-            # 36 h does not divide a day: a warning for CSV; 0 (one per month) is fine.
-            warnings = manager.slot_warnings(specs["a"])
-            self.assertEqual(len(warnings), 1)
-            self.assertIn("csv_rotate_hours 36", warnings[0])
-            self.assertEqual(manager.slot_warnings(specs["b"]), [])   # older naming: no slots
-            for hours in (0, 1, 6, 12, 24, 48, 96):
-                self.assertTrue(manager.slot_length_fits(hours), hours)
+            manager.validate_specs(list(specs.values()), check_ports=False)
+            self.assertEqual((specs["a"].csv_rotate, specs["a"].root_rotate), ("36h", "month"))
+            preview = manager.slot_previews(specs["a"], datetime(2026, 12, 6, tzinfo=timezone.utc))
+            self.assertIn("   csv 36h: 21 per month from the 1st 00:00: Tue Dec 1 00:00, Wed Dec 2 12:00", preview[0])
+            self.assertIn("last one shorter (24h, ends Fri Jan 1 00:00)", preview[0])
+            self.assertIn("   root month: one per month: Tue Dec 1 00:00 to Fri Jan 1 00:00", preview[1])
+            self.assertEqual(manager.slot_previews(specs["b"]), [])   # older naming: no slots
+            for bad in ({"csv_rotate": "1.5h"}, {"csv_rotate": "0h"}, {"csv_rotate": "2 months"},
+                        {"csv_rotate": "1d", "csv_rotate_hours": 24}):
+                config["readers"]["a"] = {**reader("/dev/ttyACM0"), **bad}
+                path.write_text(yaml.safe_dump(config, sort_keys=False))
+                with self.assertRaisesRegex(ValueError, "Reader 'a' csv_rotate"):
+                    manager.load_specs(path, root)
+            config["readers"]["a"] = {**reader("/dev/ttyACM0"), "csv_rotate": "1W"}   # reader wins over defaults
+            path.write_text(yaml.safe_dump(config, sort_keys=False))
+            self.assertEqual(manager.load_specs(path, root)[0].csv_rotate, "1w")
+            config["readers"]["a"] = reader("/dev/ttyACM0")
             config["readers"]["a"]["file_slots"] = "yes"
             path.write_text(yaml.safe_dump(config, sort_keys=False))
             with self.assertRaisesRegex(ValueError, "file_slots must be true or false"):
@@ -981,12 +989,21 @@ class ReaderManagerTests(unittest.TestCase):
         self.assertEqual(saved["pm1xx"], {"sample_rate_hz": 10, "wavelength_nm": 1470, "bandwidth": "high"})
         for key in ("sample_line", "delimiter", "baudrate", "outputs"):
             self.assertNotIn(key, saved)
-        self.assertEqual((saved["csv_rotate_hours"], saved["root_rotate_hours"]), (48, 96))
+        self.assertEqual((saved["csv_rotate"], saved["root_rotate"]), ("48h", "96h"))
         fields = saved["sensors"]["PM103"]["fields"]
         self.assertEqual(fields, [{"name": "power", "unit": "W"},
                                   {"name": "temperature", "unit": "C", "plot": False}])
         self.assertEqual(list(saved)[-1], "sensors")
         self.assertIn("Saved and validated", output)
+
+    def test_configure_asks_again_for_an_unknown_rotation(self) -> None:
+        # as above, but CSV "1.5h" (refused, asked again), then 3d; ROOT 1w
+        data, output = self.configure_with(
+            ["y", "pm", "M01286907", "10", "1470", "high", "y", "", "1.5h", "3d", "1w", "pmsensor_data"]
+        )
+        saved = data["readers"]["device1"]
+        self.assertEqual((saved["csv_rotate"], saved["root_rotate"]), ("3d", "1w"))
+        self.assertIn("csv_rotate '1.5h' is not a rotation", output)
 
     def test_configure_writes_only_changed_settings_in_order(self) -> None:
         import io
@@ -1001,7 +1018,7 @@ class ReaderManagerTests(unittest.TestCase):
                 manager.configure(path, [])
             text = path.read_text(encoding="utf-8")
         saved = yaml.safe_load(text)["readers"]["device1"]
-        for key in ("baudrate", "outputs", "csv_rotate_hours"):
+        for key in ("baudrate", "outputs", "csv_rotate", "csv_rotate_hours"):
             self.assertNotIn(key, saved)
         keys = list(saved)
         self.assertEqual(keys.index("delimiter"), keys.index("sample_line") + 1)

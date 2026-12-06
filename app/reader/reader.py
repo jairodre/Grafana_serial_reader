@@ -812,16 +812,23 @@ def parse_outputs(text: str) -> set[str]:
     return outputs
 
 
-def resolve_rotation_hours(args: argparse.Namespace) -> tuple[float, float]:
-    """Resolve independent rotations while accepting the legacy shared option."""
-    legacy = 24.0 if args.rotate_hours is None else float(args.rotate_hours)
-    csv_hours = legacy if args.csv_rotate_hours is None else float(args.csv_rotate_hours)
-    root_hours = legacy if args.root_rotate_hours is None else float(args.root_rotate_hours)
-    if csv_hours < 0:
-        raise ValueError("--csv-rotate-hours may not be negative")
-    if root_hours < 0:
-        raise ValueError("--root-rotate-hours may not be negative")
-    return csv_hours, root_hours
+def resolve_rotation(args: argparse.Namespace) -> tuple[Any, Any]:
+    """CSV and ROOT rotation periods: --csv-rotate/--root-rotate (12h, 2d, 1w, month),
+    else the older --csv-rotate-hours/--root-rotate-hours/--rotate-hours, else 1d."""
+    slots = load_slots()
+    result = []
+    for kind in ("csv", "root"):
+        text = getattr(args, f"{kind}_rotate")
+        hours = getattr(args, f"{kind}_rotate_hours")
+        if text is not None:
+            result.append(slots.parse_period(text, f"--{kind}-rotate"))
+        elif hours is not None:
+            result.append(slots.parse_period(hours, f"--{kind}-rotate-hours"))
+        elif args.rotate_hours is not None:
+            result.append(slots.parse_period(args.rotate_hours, "--rotate-hours"))
+        else:
+            result.append(slots.parse_period(slots.DEFAULT_PERIOD))
+    return result[0], result[1]
 
 
 def write_metadata_file(data_path: Path, metadata: dict[str, str], append_run: bool = False) -> Path:
@@ -887,8 +894,8 @@ class Outputs:
         channels: Sequence[Channel],
         outputs: set[str],
         root_batch_size: int,
-        csv_rotate_hours: float,
-        root_rotate_hours: float,
+        csv_rotate: Any,
+        root_rotate: Any,
         influx_sink: "InfluxSink | None",
         metadata: dict[str, str] | None = None,
         file_slots: bool = False,
@@ -901,15 +908,15 @@ class Outputs:
         self.channels = list(channels)
         self.outputs = set(outputs)
         self.root_batch_size = root_batch_size
-        self.csv_rotate_hours = csv_rotate_hours
-        self.root_rotate_hours = root_rotate_hours
+        self.slots = load_slots()
+        self.csv_rotate = self.slots.parse_period(csv_rotate, "csv_rotate")   # 12h, 2d, 1w, month
+        self.root_rotate = self.slots.parse_period(root_rotate, "root_rotate")
         self.influx_sink = influx_sink
         self.metadata = metadata
         self.metadata_path: Path | None = None
         self.csv_sink: CsvSink | SlotCsvSink | None = None
         self.root_sink: RootSink | None = None
         self.file_slots = file_slots
-        self.slots = load_slots() if file_slots else None
         self.csv_slot: Any = None
         self.root_slot: Any = None
         self._backwards_warned = False
@@ -929,10 +936,11 @@ class Outputs:
             self.close()
             raise
         mono = time.monotonic()
-        self.csv_next = (mono + csv_rotate_hours * 3600
-                         if self.csv_sink and csv_rotate_hours > 0 and not file_slots else None)
-        self.root_next = (mono + root_rotate_hours * 3600
-                          if self.root_sink and root_rotate_hours > 0 and not file_slots else None)
+        # file_slots=False: rotation after that much running time (month = never)
+        self.csv_next = (mono + self.csv_rotate.hours * 3600
+                         if self.csv_sink and self.csv_rotate.hours > 0 and not file_slots else None)
+        self.root_next = (mono + self.root_rotate.hours * 3600
+                          if self.root_sink and self.root_rotate.hours > 0 and not file_slots else None)
         if self.file_slots and self.root_sink is not None:
             self._request_merge()
 
@@ -944,7 +952,7 @@ class Outputs:
             if self.metadata is not None:
                 self.metadata_path = write_metadata_file(sink.path, self.metadata)
             return sink
-        self.csv_slot = self.slots.slot_for(moment, self.csv_rotate_hours, DISPLAY_TZ)
+        self.csv_slot = self.slots.slot_for(moment, self.csv_rotate, DISPLAY_TZ)
         sink = SlotCsvSink(self.data_dir / "csv", self.basename, self.channels, self.csv_slot.label)
         if sink.repaired:
             print(f"[FILES] {sink.path.name}: removed an incomplete last line ({sink.repaired} bytes, "
@@ -977,7 +985,7 @@ class Outputs:
                 self.metadata_path = write_metadata_file(sink.path, self.metadata)
             return sink
         moment = moment or datetime.now(timezone.utc)
-        self.root_slot = self.slots.slot_for(moment, self.root_rotate_hours, DISPLAY_TZ)
+        self.root_slot = self.slots.slot_for(moment, self.root_rotate, DISPLAY_TZ)
         day = self.slots.wall_time(moment, DISPLAY_TZ).strftime("%Y-%m-%d")
         root_dir = self.data_dir / "root"
         path = self.slots.piece_path(root_dir, self.basename, self.root_slot, file_stamp(moment), day)
@@ -1058,21 +1066,22 @@ class Outputs:
             print(f"  Metadata:    {self.metadata_path}")
         if self.file_slots:
             zone = DISPLAY_TZ_NAME or "UTC"
-            for name, slot, hours in (("CSV", self.csv_slot, self.csv_rotate_hours),
-                                      ("ROOT", self.root_slot, self.root_rotate_hours)):
+            for name, slot, period in (("CSV", self.csv_slot, self.csv_rotate),
+                                       ("ROOT", self.root_slot, self.root_rotate)):
                 if slot is None:
                     continue
-                length = "one per month" if hours == 0 else f"{hours:g} h"
-                print(f"  {name + ' slots:':<13}{length} from the 1st 00:00 ({zone}); "
-                      f"this one {slot.start_wall:%Y-%m-%d %H:%M} to {slot.end_wall:%Y-%m-%d %H:%M}")
+                anchor = {"month": "calendar months", "w": "from Monday 00:00"}.get(
+                    period.unit, "from the 1st 00:00")
+                print(f"  {name + ' slots:':<13}{period.text}, {anchor} ({zone}); "
+                      f"this one {slot.label}: {slot.start_wall:%Y-%m-%d %H:%M} to {slot.end_wall:%Y-%m-%d %H:%M}")
             if self.root_sink:
                 print(f"  ROOT pieces are merged into {self.data_dir / 'root'}/{self.basename}_<slot>.root "
                       "when their slot ends")
             return
         if self.csv_sink:
-            print("  CSV rotation: " + ("disabled" if self.csv_rotate_hours == 0 else f"{self.csv_rotate_hours:g} h"))
+            print("  CSV rotation: " + ("disabled" if self.csv_rotate.hours == 0 else f"{self.csv_rotate.hours} h of running"))
         if self.root_sink:
-            print("  ROOT rotation: " + ("disabled" if self.root_rotate_hours == 0 else f"{self.root_rotate_hours:g} h"))
+            print("  ROOT rotation: " + ("disabled" if self.root_rotate.hours == 0 else f"{self.root_rotate.hours} h of running"))
 
     def _check_slots(self, timestamp: datetime) -> None:
         for kind in ("csv", "root"):
@@ -1108,13 +1117,13 @@ class Outputs:
                 self.csv_sink.close()
                 self.csv_sink = None
                 self.csv_sink = self._open_csv()
-                self.csv_next = now + self.csv_rotate_hours * 3600
+                self.csv_next = now + self.csv_rotate.hours * 3600
                 print(f"Rotated CSV:  {self.csv_sink.path}", flush=True)
             if self.root_sink is not None and self.root_next is not None and now >= self.root_next:
                 self.root_sink.close()
                 self.root_sink = None
                 self.root_sink = self._open_root()
-                self.root_next = now + self.root_rotate_hours * 3600
+                self.root_next = now + self.root_rotate.hours * 3600
                 print(f"Rotated ROOT: {self.root_sink.path}", flush=True)
         if self.csv_sink:
             self.csv_sink.write(timestamp, values)
@@ -1152,7 +1161,7 @@ def run_reader(args: argparse.Namespace) -> int:
     outputs = parse_outputs(args.outputs)
     basename = validate_basename(args.file)
     delimiter = effective_delimiter(args)
-    csv_rotate_hours, root_rotate_hours = resolve_rotation_hours(args)
+    csv_rotate, root_rotate = resolve_rotation(args)
     if args.device_reset_seconds < 0:
         raise ValueError("--device-reset-seconds may not be negative")
     influx_url, influx_token, influx_org, influx_bucket = validate_environment(args.bucket)
@@ -1172,8 +1181,8 @@ def run_reader(args: argparse.Namespace) -> int:
         channels=channels,
         outputs=outputs,
         root_batch_size=args.root_batch_size,
-        csv_rotate_hours=csv_rotate_hours,
-        root_rotate_hours=root_rotate_hours,
+        csv_rotate=csv_rotate,
+        root_rotate=root_rotate,
         influx_sink=influx_sink,
         file_slots=not args.no_file_slots,
     )
@@ -1275,7 +1284,7 @@ def run_power_meter_reader(args: argparse.Namespace, config: dict[str, Any]) -> 
     channels, _ = load_layout(Path(args.config).resolve(), args.reader)
     outputs = parse_outputs(args.outputs)
     basename = validate_basename(args.file)
-    csv_rotate_hours, root_rotate_hours = resolve_rotation_hours(args)
+    csv_rotate, root_rotate = resolve_rotation(args)
     influx_url, influx_token, influx_org, influx_bucket = validate_environment(args.bucket)
     meter = power_meter(args, config)
     period = 1.0 / meter.settings.sample_rate_hz
@@ -1338,8 +1347,8 @@ def run_power_meter_reader(args: argparse.Namespace, config: dict[str, Any]) -> 
                         channels=channels,
                         outputs=outputs,
                         root_batch_size=args.root_batch_size,
-                        csv_rotate_hours=csv_rotate_hours,
-                        root_rotate_hours=root_rotate_hours,
+                        csv_rotate=csv_rotate,
+                        root_rotate=root_rotate,
                         influx_sink=influx_sink,
                         file_slots=not args.no_file_slots,
                         metadata=metadata,
@@ -1404,8 +1413,8 @@ def self_test_power_meter(args: argparse.Namespace, config: dict[str, Any]) -> i
         channels=channels,
         outputs=outputs,
         root_batch_size=1,
-        csv_rotate_hours=0,
-        root_rotate_hours=0,
+        csv_rotate="month",
+        root_rotate="month",
         influx_sink=None,
         metadata={
             "reader": str(args.reader or ""),
@@ -1664,16 +1673,26 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--allow-leading-column", action="store_true")
     parser.add_argument("--root-batch-size", type=int, default=64)
     parser.add_argument(
+        "--csv-rotate",
+        default=None,
+        help="CSV slot length: 12h, 36h, 1d, 4d, 1w, month (default: 1d)",
+    )
+    parser.add_argument(
+        "--root-rotate",
+        default=None,
+        help="ROOT slot length: 12h, 36h, 1d, 4d, 1w, month (default: 1d)",
+    )
+    parser.add_argument(
         "--csv-rotate-hours",
         type=float,
         default=None,
-        help="Rotate CSV files independently; 0 disables (default: 24)",
+        help="Older form of --csv-rotate in hours; 0 = month",
     )
     parser.add_argument(
         "--root-rotate-hours",
         type=float,
         default=None,
-        help="Rotate ROOT files independently; 0 disables (default: 24)",
+        help="Older form of --root-rotate in hours; 0 = month",
     )
     parser.add_argument(
         "--rotate-hours",

@@ -62,6 +62,26 @@ generated files in `app/runtime/`; `.gitignore` added; scaffold helpers removed)
 - Not run here: real `docker compose` (path resolution checked against the
   Docker documentation), `dashboard.ps1`, and the packaging scripts.
 
+## 2026-12-06 update: `csv_rotate` / `root_rotate` with units, weeks from Monday
+
+- New settings `csv_rotate` and `root_rotate`: `12h`, `36h`, `1d`, `4d`, `1w`,
+  `2w`, `month` (default `1d`). Hours and days are counted from 00:00 on the 1st
+  (the last slot of a month ends on the next 1st); weeks from Monday 00:00,
+  across month ends, files named by ISO week (`2026-W49`). The older
+  `csv_rotate_hours`/`root_rotate_hours`/`rotate_hours` still work (`0` = month);
+  both forms at one level are refused. Any whole number of hours is accepted
+  again (the restriction to lengths dividing a day was removed); fractions,
+  minutes, and `0h` are refused. `validate` prints where the slots fall this month.
+- Tests (146 Python tests pass, and the 4 shell tests): parsing and refusals,
+  reader setting before `defaults:`, `96h` and `4d` giving the same slots, 36 h
+  slots (00:00/12:00 alternating, last slot 24 h), weeks across the year end
+  (2026-W53 to 2027-W01), 2-week slots, a week with a daylight-saving change
+  (167 h), the `validate` preview text, `configure` writing `csv_rotate` and
+  asking again after `1.5h`, and a run with a weekly ROOT slot across the month
+  end and 36 h CSV slots (merged `L3_2025-W52.root`, open `2026-W01` piece).
+- Reader program run with a simulated PM103: `--csv-rotate 36h --root-rotate 1w`
+  wrote `L3_2026-12-05T1200.csv` and the piece `L3_slot2026-W49+1w_…root`.
+
 ## 2026-12-06 update: file slots (CSV append, ROOT pieces and merge)
 
 - New `app/reader/slots.py`; `Outputs` in `reader.py` uses it unless
@@ -70,7 +90,7 @@ generated files in `app/runtime/`; `.gitignore` added; scaffold helpers removed)
 - New `app/tests/test_slots.py` (31 tests, simulated timestamps and clock):
   slot boundaries, month ends (December, 28- and 29-day February), both daylight
   saving changes (23- and 25-hour days, the repeated 01:00 hour in one slot),
-  monthly slots, uneven lengths; CSV append across restarts with one header, a
+  monthly slots; CSV append across restarts with one header, a
   torn last line removed, a header change going to `_2.csv`, a second writer
   refused by the lock; merge read-back, unreadable piece kept, branch change to
   `_2.root`, empty pieces removed, a stop in the middle (pieces kept, no
@@ -80,16 +100,15 @@ generated files in `app/runtime/`; `.gitignore` added; scaffold helpers removed)
   next slot; rows across a month end; the clock going back; metadata of every
   run kept; `close()` stopping a waiting merge in under 3 s; `file_slots: false`
   keeping the older names.
-- Manager test: `file_slots` read from `defaults:`/reader, `--no-file-slots` in
-  the Docker command and host arguments, non-boolean refused, `validate` warning
-  for lengths that do not divide a day.
+- Manager tests: `file_slots` read from `defaults:`/reader, `--no-file-slots` in
+  the Docker command and host arguments, non-boolean refused.
 - Run of the real reader program with a simulated PM103 (Mountain time): two
   runs appended to `L3_2026-12-01.csv` (monthly CSV) and left two pieces in
   `data/root/2026-12-06/`; a run killed with `kill -9` left a readable piece; a
   torn CSV line was removed at the next start; pieces of an ended slot plus a
   stale `.merging` file were merged into one file (119 entries = 37 + 37 + 45)
   at start.
-- Totals: 139 Python tests and the 4 shell tests pass.
+- Totals at that point: 141 Python tests and the 4 shell tests passed.
 
 ## 2026-12-05 update: `timezone` setting
 

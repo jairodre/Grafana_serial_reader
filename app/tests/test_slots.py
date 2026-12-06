@@ -79,7 +79,9 @@ class SlotCalculationTests(unittest.TestCase):
         self.assertEqual((month.label, month.span), ("2026-12-01", "month"))
         self.assertEqual(month.end_wall, datetime(2027, 1, 1))
         self.assertEqual(self.slot(12, 2026, 12, 6, 13, 0).label, "2026-12-06T1200")
-        self.assertEqual(self.slot(10, 2026, 12, 2, 7, 0).label, "2026-12-02T0600")   # uneven length
+        self.assertEqual(self.slot(8, 2026, 12, 2, 7, 0).label, "2026-12-02T0000")
+        self.assertEqual(self.slot(8, 2026, 12, 2, 16, 0).label, "2026-12-02T1600")
+        self.assertEqual(self.slot(72, 2026, 12, 31, 9, 0).label, "2026-12-31")   # 1st, 4th, ..., 31st
 
     def test_daylight_saving_changes(self) -> None:
         spring = self.slot(24, 2026, 3, 8, 12, 0)   # 23-hour day
@@ -95,11 +97,69 @@ class SlotCalculationTests(unittest.TestCase):
         slot = slots.slot_for(utc(2026, 12, 6, 3, 0), 24, None)
         self.assertEqual((slot.label, slot.start_utc), ("2026-12-06", utc(2026, 12, 6)))
 
-    def test_fits_evenly(self) -> None:
-        for hours in (0, 1, 6, 12, 24, 48, 96):
-            self.assertTrue(slots.fits_evenly(hours), hours)
-        for hours in (10, 36, 100):
-            self.assertFalse(slots.fits_evenly(hours), hours)
+    def test_rotation_texts(self) -> None:
+        cases = {"12h": "12h", "36H": "36h", " 4 d ": "4d", "1w": "1w", "2w": "2w", "month": "month",
+                 "Month": "month", 24: "24h", 0: "month", "0": "month", "96": "96h", 36.0: "36h"}
+        for value, text in cases.items():
+            self.assertEqual(slots.parse_period(value).text, text, value)
+        for bad in ("1.5h", "0h", "0d", "90m", "2 months", "1y", "", -1, 1.5, True, None):
+            with self.assertRaises(ValueError, msg=bad):
+                slots.parse_period(bad, "csv_rotate")
+        self.assertEqual(slots.parse_period("96h").key, slots.parse_period("4d").key)
+        self.assertNotEqual(slots.parse_period("168h").key, slots.parse_period("1w").key)   # 1w: Mondays
+        self.assertEqual(slots.parse_period("2d").hours, 48)
+        self.assertEqual(slots.parse_period("1w").hours, 168)
+        self.assertEqual(slots.parse_period("month").hours, 0)
+
+    def test_rotation_setting_reader_wins(self) -> None:
+        setting = slots.rotation_setting
+        self.assertEqual(setting({}, {}, "csv").text, "1d")
+        self.assertEqual(setting({"csv_rotate_hours": 48}, {}, "csv").text, "48h")
+        self.assertEqual(setting({"csv_rotate": "1w"}, {"csv_rotate_hours": 12}, "csv").text, "12h")
+        self.assertEqual(setting({"rotate_hours": 6}, {"root_rotate": "2d"}, "root").text, "2d")
+        self.assertEqual(setting({"rotate_hours": 6}, {}, "root").text, "6h")
+        with self.assertRaisesRegex(ValueError, "both set"):
+            setting({}, {"csv_rotate": "1d", "csv_rotate_hours": 24}, "csv")
+
+    def test_36_hours(self) -> None:
+        starts = [self.slot("36h", 2026, 12, day, hour, 0).start_wall for day, hour in
+                  ((1, 5), (2, 13), (4, 1), (31, 5))]
+        self.assertEqual(starts, [datetime(2026, 12, 1), datetime(2026, 12, 2, 12),
+                                  datetime(2026, 12, 4), datetime(2026, 12, 31)])
+        self.assertEqual(self.slot("36h", 2026, 12, 2, 13, 0).label, "2026-12-02T1200")
+        self.assertEqual(self.slot("36h", 2026, 12, 31, 5, 0).end_wall, datetime(2027, 1, 1))   # 24 h left
+        four_days, hours = self.slot("4d", 2026, 12, 6, 12, 0), self.slot(96, 2026, 12, 6, 12, 0)
+        self.assertEqual((four_days.label, four_days.start_utc, four_days.end_utc),
+                         (hours.label, hours.start_utc, hours.end_utc))
+
+    def test_weeks_start_on_monday_and_cross_month_ends(self) -> None:
+        slot = self.slot("1w", 2026, 12, 31, 12, 0)   # a Thursday
+        self.assertEqual((slot.label, slot.span), ("2026-W53", "1w"))
+        self.assertEqual((slot.start_wall, slot.end_wall), (datetime(2026, 12, 28), datetime(2027, 1, 4)))
+        self.assertEqual(self.slot("1w", 2027, 1, 3, 23, 59).label, "2026-W53")   # still the same week
+        self.assertEqual(self.slot("1w", 2027, 1, 4, 0, 0).label, "2027-W01")
+        two = self.slot("2w", 2026, 12, 9, 12, 0)
+        self.assertEqual(two.start_wall.weekday(), 0)
+        self.assertEqual(two.end_wall - two.start_wall, timedelta(weeks=2))
+        self.assertTrue(two.start_wall <= datetime(2026, 12, 9, 12) < two.end_wall)
+        # a week with a daylight-saving change is 167 or 169 real hours
+        spring = self.slot("1w", 2026, 3, 8, 12, 0)
+        self.assertEqual(spring.end_utc - spring.start_utc, timedelta(hours=167))
+        self.assertEqual(slots.slot_end_wall("2026-W53", "1w"), datetime(2027, 1, 4))
+        path = slots.piece_path(Path("/r"), "L3", slot, "20261231T120000_000000MST", "2026-12-31")
+        piece = slots.parse_piece(path)
+        self.assertEqual((piece.label, piece.span), ("2026-W53", "1w"))
+
+    def test_preview(self) -> None:
+        now = denver(2026, 12, 6, 12, 0)
+        self.assertEqual(slots.preview("1d", now, self.tz),
+                         "31 per month from the 1st 00:00: Tue Dec 1 00:00, Wed Dec 2 00:00, "
+                         "Thu Dec 3 00:00, ..., Thu Dec 31 00:00")
+        self.assertIn("last one shorter (72h, ends Fri Jan 1 00:00)", slots.preview("4d", now, self.tz))
+        self.assertEqual(slots.preview("1w", now, self.tz),
+                         "from Monday 00:00: Mon Nov 30 00:00, Mon Dec 7 00:00, Mon Dec 14 00:00, ...")
+        self.assertEqual(slots.preview("month", now, self.tz),
+                         "one per month: Tue Dec 1 00:00 to Fri Jan 1 00:00")
 
     def test_piece_names(self) -> None:
         slot = self.slot(96, 2026, 12, 6, 12, 0)
@@ -317,7 +377,7 @@ class OutputsSlotTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             files = reader.Outputs(
                 data_dir=self.dir, basename="L3", channels=self.channels, outputs=set(outputs),
-                root_batch_size=4, csv_rotate_hours=csv_hours, root_rotate_hours=root_hours,
+                root_batch_size=4, csv_rotate=csv_hours, root_rotate=root_hours,
                 influx_sink=None, metadata=metadata, file_slots=True, now=start, clock=clock,
             )
             files.wait_for_merge(10)   # the merge started at start-up
@@ -440,7 +500,7 @@ class OutputsSlotTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 files = reader.Outputs(
                     data_dir=self.dir, basename="L3", channels=self.channels, outputs={"csv", "root"},
-                    root_batch_size=4, csv_rotate_hours=24, root_rotate_hours=48, influx_sink=None,
+                    root_batch_size=4, csv_rotate="1d", root_rotate="2d", influx_sink=None,
                     file_slots=True, now=later, clock=Clock(later),
                 )
                 began = datetime.now()
@@ -457,7 +517,7 @@ class OutputsSlotTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             files = reader.Outputs(
                 data_dir=self.dir, basename="L3", channels=self.channels, outputs={"csv", "root"},
-                root_batch_size=4, csv_rotate_hours=24, root_rotate_hours=24, influx_sink=None,
+                root_batch_size=4, csv_rotate="1d", root_rotate="1d", influx_sink=None,
                 file_slots=False,
             )
             files.write(datetime.now(timezone.utc), [1.0])
@@ -466,6 +526,22 @@ class OutputsSlotTests(unittest.TestCase):
         self.assertRegex(files.csv_sink.path.name, pattern)
         self.assertEqual(files.root_sink.path.parent, self.dir / "root")   # no day folder
         self.assertRegex(files.root_sink.path.name, pattern)
+
+    def test_weekly_root_across_the_month_end_and_36h_csv(self) -> None:
+        start = denver(2025, 12, 27, 0, 0)   # a Saturday
+        files = self.outputs(start, csv_hours="36h", root_hours="1w")
+        self.run_rows(files, start, 10, timedelta(hours=12))   # to Dec 31 12:00
+        root = self.dir / "root"
+        self.assertEqual(entries(root / "L3_2025-W52.root"), 4)   # Sat 27 and Sun 28 (Mon 22 - Mon 29)
+        self.assertEqual([(p.label, entries(p.path)) for p in slots.find_pieces(root, "L3")], [("2026-W01", 6)])
+        names = sorted(p.name for p in (self.dir / "csv").glob("*.csv"))
+        # 36 h from Dec 1 00:00: ..., Dec 26 12:00, Dec 28 00:00, Dec 29 12:00, Dec 31 00:00 (24 h left)
+        self.assertEqual(names, ["L3_2025-12-26T1200.csv", "L3_2025-12-28T0000.csv",
+                                 "L3_2025-12-29T1200.csv", "L3_2025-12-31T0000.csv"])
+
+    def test_bad_rotation_is_refused(self) -> None:
+        with self.assertRaisesRegex(ValueError, "root_rotate '1.5h' is not a rotation"):
+            self.outputs(denver(2025, 12, 5), root_hours="1.5h")
 
     def test_command_line_switch(self) -> None:
         parser = reader.build_parser()

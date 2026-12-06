@@ -626,8 +626,8 @@ defaults:
   outputs: [csv, root]
   measurement: arduino_data
   root_batch_size: 64
-  csv_rotate_hours: 24
-  root_rotate_hours: 24
+  csv_rotate: 1d
+  root_rotate: 1d
   device_reset_seconds: 2
 
 readers:
@@ -664,8 +664,8 @@ These values apply to every reader unless a reader overrides them. They prevent 
 | `outputs` | Local formats: `[csv]`, `[root]`, or `[csv, root]` |
 | `measurement` | InfluxDB measurement name used for all points from this reader unless overridden |
 | `root_batch_size` | Number of rows accumulated before writing a ROOT batch; 64 balances small memory use and file efficiency |
-| `csv_rotate_hours` | Length of the CSV slots, counted from 00:00 on the 1st of each month; `0` = one CSV per month |
-| `root_rotate_hours` | Length of the ROOT slots, the same way; `0` = one ROOT file per month |
+| `csv_rotate` | CSV slot length: `12h`, `36h`, `1d`, `4d` (from 00:00 on the 1st; the last slot of a month ends on the next 1st), `1w`, `2w` (from Monday 00:00, across month ends), or `month`. Default `1d`. The older `csv_rotate_hours: 24` still works (`0` = `month`) |
+| `root_rotate` | ROOT slot length, the same way (older form `root_rotate_hours`) |
 | `file_slots` | `true` (default): fixed calendar slots, CSV appended across restarts, ROOT pieces merged at the end of each slot. `false`: new files at every start, rotated after that many hours of running |
 | `device_reset_seconds` | Wait after opening the serial port, then discard startup text; many Arduino boards reset when their USB port opens |
 
@@ -789,7 +789,7 @@ has one generic reader, `device1`, with four fields and `enabled: false`.
 | `Port`, `Baudrate` | Serial only. Pick a listed port by number or type one |
 | `Separator between values` | `comma`, `tab`, `semicolon`, `space`, or `auto`; the example `sample_line` is rewritten with the new separator so validation keeps passing |
 | `Paste one line exactly as your device sends it` | Enter keeps the fields. A pasted line becomes `sample_line` when its value count matches the fields; otherwise `configure` offers to replace the fields with that many generic ones (`CH1` … `CHn`). A line that is not all numbers with the chosen separator is refused and asked again |
-| `Saved files`, rotation hours, `Output basename` | Local CSV/ROOT output |
+| `Saved files`, CSV/ROOT rotation (`12h`, `1d`, `1w`, `month`, …), `Output basename` | Local CSV/ROOT output |
 
 You never enter a channel count: it comes from the fields, the pasted line, or
 the power-meter answers. Use an editor afterwards to rename fields, add units,
@@ -887,8 +887,8 @@ python reader.py \
   --setup rtd_setup \
   --measurement arduino_data \
   --outputs csv,root \
-  --csv-rotate-hours 24 \
-  --root-rotate-hours 24
+  --csv-rotate 1d \
+  --root-rotate 1d
 ```
 
 `delimiter`, `plot`, and `skip` are not passed as arguments: the reader reads
@@ -963,17 +963,21 @@ ROOT output uses the Python `uproot` package. A full CERN ROOT installation is n
 
 ### Why CSV and ROOT rotation are independent
 
-The reader has separate timers. For example:
+CSV and ROOT have separate slots. For example:
 
 ```yaml
 outputs: [csv, root]
-csv_rotate_hours: 12
-root_rotate_hours: 48
+csv_rotate: 12h
+root_rotate: 1w
 ```
 
-creates a new CSV every 12 hours and a new ROOT file every 48 hours. Closing/reopening CSV does not close ROOT, and vice versa.
+gives one CSV per 12 hours (00:00 and 12:00) and one ROOT file per week
+(Monday to Monday). Switching CSV files does not close ROOT, and vice versa.
 
-Normal `stop`, `start`, and `restartall` also close active files and create new timestamped files on the next start. Existing files are never appended to or overwritten.
+With file slots (the default), `stop`, `start`, and `restartall` continue the
+CSV of the current slot and add a ROOT piece that is merged when the slot ends;
+see README section [7]. With `file_slots: false`, every start creates new
+timestamped files, and existing files are never appended to.
 
 ### InfluxDB queue
 
@@ -1674,7 +1678,7 @@ Use this mapping:
 | CSV names/order/units | `config/readers.yaml` |
 | Which readers run | `enabled: true/false` in `config/readers.yaml` |
 | CSV vs ROOT vs both | `outputs:` in `config/readers.yaml` |
-| File rotation intervals | `csv_rotate_hours` / `root_rotate_hours` in `config/readers.yaml` |
+| File rotation (slot length) | `csv_rotate` / `root_rotate` in `config/readers.yaml` (`12h`, `1d`, `1w`, `month`, …) |
 | How long reader log files are kept | `log_days` / `log_max_mb` in `config/readers.yaml` |
 | Dates in local time instead of UTC | `timezone: America/Denver` in `config/readers.yaml` |
 | Database retention | `.env`, then `./dashboard.sh retention` for an existing bucket |
@@ -1997,11 +2001,11 @@ outputs: [csv, root]  # both, the default
 CSV and ROOT are separate sink objects. A reader set to CSV-only does not import/create a ROOT sink; a ROOT-only reader does not open a CSV file. They have their own clocks:
 
 ```yaml
-csv_rotate_hours: 24
-root_rotate_hours: 24
+csv_rotate: 1d
+root_rotate: 1d
 ```
 
-Changing one does not conflict with the other. Files are created below `data/csv/` and `data/root/`; normal stop/restart closes the active sink and a later start opens a new file without overwriting the older one.
+Changing one does not conflict with the other. Files are created below `data/csv/` and `data/root/`; with file slots a restart continues the CSV of the slot and adds a ROOT piece, and nothing is ever overwritten.
 
 ### Time zone of dates: `timezone`
 
@@ -2207,7 +2211,7 @@ This version does not replay old database writes from CSV/ROOT automatically. Th
 | `looks_like_status_message` | Distinguishes normal device text/status output from a numeric record. |
 | `validate_environment` | Requires Influx URL/org/bucket/token before live acquisition starts. |
 | `parse_outputs` | Turns `csv`, `root`, or `csv,root` CLI text into a validated set. |
-| `resolve_rotation_hours` | Uses independent rotations while supporting the old shared `--rotate-hours` fallback. |
+| `resolve_rotation` | CSV and ROOT periods from `--csv-rotate`/`--root-rotate` (`12h`, `1d`, `1w`, `month`), else the older `--csv-rotate-hours`/`--root-rotate-hours`/`--rotate-hours`, else `1d`. |
 | `Outputs` | Opens the selected CSV/ROOT files plus InfluxDB and for power meters writes `<file>_metadata.csv` and adds `reconnected_utc` lines. With file slots it switches files by each row's time stamp (never backwards), writes ROOT pieces into `data/root/<day>/`, and runs the merge of ended slots in a background thread that `close()` stops within about 3 s. Without, it rotates by elapsed time. |
 | `run_reader` | Serial reconnect/read/parse/timestamp/write/status loop; hands readers with a `pm1xx:` block to `run_power_meter_reader`. |
 | `run_power_meter_reader` | Connects to the meter, opens the outputs with its metadata, polls the fields at `sample_rate_hz`, and reconnects after USB errors. |
@@ -2225,8 +2229,9 @@ This version does not replay old database writes from CSV/ROOT automatically. Th
 
 | Name | Role |
 |---|---|
-| `slot_for(moment, hours, tz)` | The `Slot` of a time stamp: local wall clock, anchored at 00:00 on the 1st, `start + k × length`, the last slot cut at the next 1st; `hours = 0` is the whole month. Start and end are converted to UTC with the time zone, so daylight-saving days are 23 or 25 hours long. |
-| `fits_evenly` | Whether boundaries fall at the same times every day (`validate` warns otherwise, through `slot_warnings` in the manager). |
+| `Period`, `parse_period`, `rotation_setting` | A rotation: whole hours, days, or weeks, or `month` (old numbers are hours, `0` = month). `rotation_setting` reads `csv_rotate`/`root_rotate` or the older `_hours` keys, the reader's own value before `defaults:`, and refuses both forms at one level. `Period.key` is equal for `96h` and `4d`. |
+| `slot_for(moment, period, tz)` | The `Slot` of a time stamp, on the local wall clock. Hours/days: `the 1st 00:00 + k × length`, the last slot cut at the next 1st. Weeks: `Monday 2001-01-01 + k × weeks`, not cut at month ends, label `YYYY-Www` (ISO week of the start). Month: the calendar month. Start and end are converted to UTC with the time zone, so daylight-saving days are 23 or 25 hours long. |
+| `preview` | The line `validate` prints per output: the slots of the current month (or the next weeks). |
 | `piece_path`, `parse_piece`, `find_pieces` | ROOT piece names: `data/root/<day>/<basename>_slot<label>+<span>_<stamp>.root`. The span (`96h`, `month`) is stored so a piece is merged by the length it was written with. |
 | `closed_slots` | Pieces whose slot has ended (by the writer's clock), without the open piece. |
 | `merge_slot` | Leftover pieces already listed in a merged file are removed (stop after the rename); readable pieces are grouped by branch signature; each group is copied in chunks of `MERGE_STEP_ENTRIES` into `<target>.root.merging` (the stop event is checked at every chunk), read back (entries, branch names, time order), renamed with `os.replace`, and only then are its pieces and empty day folders deleted. Unreadable pieces are kept. |
@@ -2764,8 +2769,8 @@ defaults:                       # inherited by every reader unless overridden
   outputs: [csv, root]
   measurement: arduino_data
   root_batch_size: 64
-  csv_rotate_hours: 24
-  root_rotate_hours: 24
+  csv_rotate: 1d
+  root_rotate: 1d
   device_reset_seconds: 2
 ```
 

@@ -10,8 +10,8 @@ defaults:
   outputs: [csv, root]
   measurement: arduino_data
   root_batch_size: 64
-  csv_rotate_hours: 24
-  root_rotate_hours: 24
+  csv_rotate: 1d
+  root_rotate: 1d
   device_reset_seconds: 2
 
 # Every field is one value of the serial line, in order (across all sensors):

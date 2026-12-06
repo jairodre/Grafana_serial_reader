@@ -34,8 +34,8 @@ class ReaderSpec:
     setup: str
     measurement: str
     root_batch_size: int
-    csv_rotate_hours: float
-    root_rotate_hours: float
+    csv_rotate: str               # slot length: 12h, 36h, 1d, 4d, 1w, month
+    root_rotate: str
     device_reset_seconds: float
     kind: str = "serial"  # "serial" or "pm1xx" (Thorlabs power meter over USB)
     has_guards: bool = False      # a sensor of this reader has guards: (needs .env, --project-root)
@@ -310,26 +310,41 @@ def parse_file_slots(value: Any, reader_name: str) -> bool:
     return value
 
 
-def slot_length_fits(hours: float) -> bool:
-    """True when slot boundaries fall at the same clock times every day (0 = monthly)."""
-    if hours <= 0 or hours % 24 == 0:
-        return True
-    return hours < 24 and (24 / hours).is_integer()
+def load_slots() -> Any:
+    """Import the file-slot module that sits next to this file."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import slots
+
+    return slots
 
 
-def slot_warnings(spec: "ReaderSpec") -> list[str]:
+def reader_rotation(defaults: dict[str, Any], raw: dict[str, Any], kind: str, reader_name: str) -> str:
+    """`csv_rotate`/`root_rotate` (or the older `_hours` keys) as text such as 1d, 36h, 1w, month."""
+    try:
+        return load_slots().rotation_setting(defaults, raw, kind).text
+    except ValueError as error:
+        raise ValueError(f"Reader '{reader_name}' {error}") from None
+
+
+def slot_previews(spec: "ReaderSpec", now: datetime | None = None) -> list[str]:
+    """For validate: where the slots of each saved file type fall around now."""
     if not spec.file_slots:
         return []
-    warnings = []
-    for kind, hours in (("csv", spec.csv_rotate_hours), ("root", spec.root_rotate_hours)):
-        if kind not in spec.outputs or slot_length_fits(hours):
-            continue
-        warnings.append(
-            f"WARNING {spec.name}: {kind}_rotate_hours {hours:g} does not divide a day evenly, so slot "
-            "boundaries move from day to day (they still restart on the 1st of each month). "
-            "Lengths such as 6, 12, 24, 48 or 96 h, or 0 (one file per month), give the same times every day."
-        )
-    return warnings
+    slots = load_slots()
+    if spec.timezone:
+        from zoneinfo import ZoneInfo
+
+        tz = ZoneInfo(spec.timezone)
+    else:
+        tz = None
+    moment = now or datetime.now(timezone.utc)
+    lines = []
+    for kind, period in (("csv", spec.csv_rotate), ("root", spec.root_rotate)):
+        if kind in spec.outputs:
+            lines.append(f"   {kind} {period}: {slots.preview(period, moment, tz)}")
+    return lines
 
 
 def parse_log_max_mb(value: Any, reader_name: str) -> float:
@@ -377,7 +392,6 @@ def load_specs(
                 "are too similar for Grafana; use the same name or a clearly different one"
             )
 
-        legacy_rotate_hours = float(merged.get("rotate_hours", 24))
         spec = ReaderSpec(
             name=str(name),
             port=str(merged.get("port", "")).strip(),
@@ -389,12 +403,8 @@ def load_specs(
             setup=str(merged.get("setup", name)),
             measurement=str(merged.get("measurement", "arduino_data")),
             root_batch_size=int(merged.get("root_batch_size", 64)),
-            csv_rotate_hours=float(
-                merged.get("csv_rotate_hours", legacy_rotate_hours)
-            ),
-            root_rotate_hours=float(
-                merged.get("root_rotate_hours", legacy_rotate_hours)
-            ),
+            csv_rotate=reader_rotation(defaults, raw, "csv", str(name)),
+            root_rotate=reader_rotation(defaults, raw, "root", str(name)),
             device_reset_seconds=float(merged.get("device_reset_seconds", 2)),
             kind="pm1xx" if is_power_meter(merged) else "serial",
             timezone=check_timezone(merged.get("timezone"), str(name)),
@@ -478,10 +488,6 @@ def validate_specs(specs: list[ReaderSpec], check_ports: bool) -> None:
             raise ValueError(f"Reader '{spec.name}' has an invalid baudrate")
         if spec.root_batch_size < 1:
             raise ValueError(f"Reader '{spec.name}' has an invalid root_batch_size")
-        if spec.csv_rotate_hours < 0:
-            raise ValueError(f"Reader '{spec.name}' has an invalid csv_rotate_hours")
-        if spec.root_rotate_hours < 0:
-            raise ValueError(f"Reader '{spec.name}' has an invalid root_rotate_hours")
         if spec.device_reset_seconds < 0:
             raise ValueError(f"Reader '{spec.name}' has an invalid device_reset_seconds")
 
@@ -503,8 +509,8 @@ def reader_arguments(
         "--measurement", spec.measurement,
         "--outputs", ",".join(spec.outputs),
         "--root-batch-size", str(spec.root_batch_size),
-        "--csv-rotate-hours", str(spec.csv_rotate_hours),
-        "--root-rotate-hours", str(spec.root_rotate_hours),
+        "--csv-rotate", spec.csv_rotate,
+        "--root-rotate", spec.root_rotate,
         "--device-reset-seconds", str(spec.device_reset_seconds),
         *log_arguments(spec, str((project_root / "data" / "logs").resolve())),
         *([] if spec.file_slots else ["--no-file-slots"]),
@@ -704,8 +710,8 @@ BUILTIN_DEFAULTS: dict[str, Any] = {
     "baudrate": 115200,
     "delimiter": "comma",
     "outputs": ["csv", "root"],
-    "csv_rotate_hours": 24,
-    "root_rotate_hours": 24,
+    "csv_rotate": "1d",
+    "root_rotate": "1d",
     "root_batch_size": 64,
     "device_reset_seconds": 2,
     "measurement": "arduino_data",
@@ -716,7 +722,8 @@ BUILTIN_DEFAULTS: dict[str, Any] = {
 # Order of reader settings when configure writes readers.yaml; sensors always last.
 READER_KEY_ORDER = (
     "enabled", "port", "baudrate", "output_basename", "setup", "dashboard", "measurement",
-    "sample_line", "delimiter", "pm1xx", "outputs", "csv_rotate_hours", "root_rotate_hours",
+    "sample_line", "delimiter", "pm1xx", "outputs", "csv_rotate", "root_rotate",
+    "csv_rotate_hours", "root_rotate_hours",
     "root_batch_size", "device_reset_seconds", "timezone", "log_days", "log_max_mb", "file_slots",
 )
 SERIAL_ONLY_KEYS = ("sample_line", "delimiter", "baudrate", "device_reset_seconds")
@@ -728,6 +735,9 @@ def same_setting(key: str, left: Any, right: Any) -> bool:
             return normalize_outputs(left) == normalize_outputs(right)
         if key == "delimiter":
             return resolve_delimiter(left) == resolve_delimiter(right)
+        if key in {"csv_rotate", "root_rotate"}:
+            slots = load_slots()
+            return slots.parse_period(left).key == slots.parse_period(right).key
         if key in {"baudrate", "csv_rotate_hours", "root_rotate_hours", "root_batch_size",
                    "device_reset_seconds"}:
             return float(left) == float(right)
@@ -739,6 +749,15 @@ def same_setting(key: str, left: Any, right: Any) -> bool:
 def drop_default_values(raw: dict[str, Any], defaults: dict[str, Any]) -> None:
     """Remove reader settings that only repeat `defaults:` (or the built-in default)."""
     for key, builtin in BUILTIN_DEFAULTS.items():
+        if key in {"csv_rotate", "root_rotate"}:
+            kind = key.split("_")[0]
+            try:
+                inherited = load_slots().rotation_setting(defaults, {}, kind)
+            except ValueError:
+                continue
+            if key in raw and same_setting(key, raw[key], inherited):
+                del raw[key]
+            continue
         if key in raw and same_setting(key, raw[key], defaults.get(key, builtin)):
             del raw[key]
 
@@ -915,21 +934,26 @@ def configure(path: Path, available_ports: list[str]) -> None:
         if answer:
             raw["outputs"] = list(normalize_outputs(answer))
         selected_outputs = normalize_outputs(raw.get("outputs", effective.get("outputs", ["csv", "root"])))
-        legacy_rotate = float(effective.get("rotate_hours", 24))
-        if "csv" in selected_outputs:
-            current_csv_rotation = effective.get("csv_rotate_hours", legacy_rotate)
-            answer = input(
-                f"  CSV rotation hours; 0 disables [{current_csv_rotation}]: "
-            ).strip()
-            if answer:
-                raw["csv_rotate_hours"] = _number(answer)
-        if "root" in selected_outputs:
-            current_root_rotation = effective.get("root_rotate_hours", legacy_rotate)
-            answer = input(
-                f"  ROOT rotation hours; 0 disables [{current_root_rotation}]: "
-            ).strip()
-            if answer:
-                raw["root_rotate_hours"] = _number(answer)
+        slots = load_slots()
+        for kind, label in (("csv", "CSV"), ("root", "ROOT")):
+            if kind not in selected_outputs:
+                continue
+            try:
+                current = slots.rotation_setting(defaults, raw, kind).text
+            except ValueError:
+                current = slots.DEFAULT_PERIOD
+            while True:
+                answer = input(f"  {label} rotation: 12h, 36h, 1d, 4d, 1w, or month [{current}]: ").strip()
+                if not answer:
+                    break
+                try:
+                    period = slots.parse_period(answer, f"{kind}_rotate")
+                except ValueError as error:
+                    print(f"  {error}")
+                    continue
+                raw.pop(f"{kind}_rotate_hours", None)
+                raw[f"{kind}_rotate"] = period.text
+                break
         answer = input(
             f"  Output basename [{effective.get('output_basename', name)}]: "
         ).strip()
@@ -998,8 +1022,8 @@ def compose_overlay(specs: list[ReaderSpec]) -> str:
                 "--measurement", spec.measurement,
                 "--outputs", ",".join(spec.outputs),
                 "--root-batch-size", str(spec.root_batch_size),
-                "--csv-rotate-hours", str(spec.csv_rotate_hours),
-                "--root-rotate-hours", str(spec.root_rotate_hours),
+                "--csv-rotate", spec.csv_rotate,
+                "--root-rotate", spec.root_rotate,
                 "--device-reset-seconds", str(spec.device_reset_seconds),
                 *log_arguments(spec, "/app/data/logs"),
                 *([] if spec.file_slots else ["--no-file-slots"]),
@@ -1895,8 +1919,8 @@ def main() -> int:
                     else f"{spec.port} @ {spec.baudrate}"
                 )
                 print(f"OK {spec.name}: {where}, outputs={','.join(spec.outputs)}")
-                for warning in slot_warnings(spec):
-                    print(warning)
+                for line in slot_previews(spec):
+                    print(line)
             # Builds every dashboard, so layout mistakes show up here, not at start.
             boards = build_dashboards(config_path)
             settings = dashboard_settings(read_yaml(config_path))
