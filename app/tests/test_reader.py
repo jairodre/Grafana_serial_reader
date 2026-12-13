@@ -420,7 +420,13 @@ class TimezoneTests(unittest.TestCase):
                 sink.write(moment, [1.5])
                 sink.close()
                 self.assertEqual((self.dir / f"data_{index}.csv").read_text().splitlines(), expected)
-            for bad in ("utc", "", "ns,seconds", []):
+            reader.set_csv_times("local")
+            sink = reader.CsvSink(self.dir, "data", [channel], session_stamp="local")
+            sink.write(moment, [1.5])
+            sink.close()
+            self.assertEqual((self.dir / "data_local.csv").read_text().splitlines(),
+                             ["timestamp_local,S.v", "2026-12-04T20:50:01.123456-07:00,1.5"])
+            for bad in ("", "ns,seconds", []):
                 with self.assertRaises(ValueError, msg=bad):
                     reader.set_csv_times(bad)
         finally:

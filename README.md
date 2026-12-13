@@ -391,7 +391,7 @@ those dates are in that time zone, with daylight saving handled automatically:
 |---|---|---|
 | File names (slots) | `current_data_2026-12-05.csv`: the UTC day | `current_data_2026-12-04.csv`: the Mountain-time day |
 | ROOT piece names (and the names with `file_slots: false`) | `…_20261205T035001_123456Z.root` | `…_20261204T205001_123456MST.root` |
-| CSV column `timestamp_local` (only with `csv_times: [ns, local]`) | UTC | e.g. `2026-12-04T20:50:01.123-07:00` |
+| CSV column `timestamp_local` (only with `local` in `csv_times`) | UTC | e.g. `2026-12-04T20:50:01.123-07:00` |
 | `data/logs` file dates and line times | UTC, new file at UTC midnight | Mountain time, new file at local midnight |
 | Guard events, `./dashboard.sh guards`, messages' `{time}`, power-meter metadata | UTC | Mountain time (`MST`/`MDT`), plus UTC where it was already written |
 
@@ -403,20 +403,25 @@ your browser's time zone.
 
 **Time columns in CSV files: `csv_times`.** By default a CSV row has one time,
 `timestamp_ns`: the exact UTC time in nanoseconds since 1970, the same number as
-in ROOT and InfluxDB. That keeps files small (about a third of the size with
-all three columns). Readable dates are easy to get back, for example in Python
+in ROOT and InfluxDB, and the smallest column (20 bytes per row). Readable dates
+are easy to get back, for example in Python
 `pd.to_datetime(df["timestamp_ns"], unit="ns", utc=True).dt.tz_convert("America/Denver")`,
-or in Excel `=A2/86400000000000+DATE(1970,1,1)` (UTC). To also write them in
-the file, add them (under `defaults:` or on one reader):
+or in Excel `=A2/86400000000000+DATE(1970,1,1)` (UTC). `csv_times` (under
+`defaults:` or on one reader) chooses any of the three columns:
 
-| `csv_times` | CSV time columns |
-|---|---|
-| `[ns]` (default) | `timestamp_ns` |
-| `[ns, utc]` | `timestamp_utc`, `timestamp_ns` |
-| `[ns, utc, local]` | `timestamp_utc`, `timestamp_ns`, `timestamp_local` (local time of `timezone`) |
+| `csv_times` | CSV time columns | Example |
+|---|---|---|
+| `[ns]` (default) | `timestamp_ns` | `1796442601123456000` |
+| `[local]` | `timestamp_local` (local time of `timezone`, with its offset) | `2026-12-04T20:50:01.123456-07:00` |
+| `[utc]` | `timestamp_utc` | `2026-12-05T03:50:01.123456+00:00` |
+| `[ns, local]`, `[ns, utc, local]`, … | those columns, in the order utc, ns, local | |
 
-`ns` is always included. A change of `csv_times` changes the CSV header, so the
-current slot continues in `<basename>_<slot>_2.csv`; the next slot is normal again.
+Only the CSV changes: the reader still records `timestamp_ns` for every row, and
+ROOT files and InfluxDB always keep it. The offset (`-07:00`, `-06:00` in summer)
+keeps `timestamp_local` unambiguous, even in the November hour that happens
+twice; without `timezone`, `local` is UTC (`+00:00`). A change of `csv_times`
+changes the CSV header, so the current slot continues in
+`<basename>_<slot>_2.csv`; the next slot is normal again.
 
 Everything a reader prints (start-up details, `[IGNORED]` lines, serial or meter
 errors, `[GUARD]` lines) is also kept in `data/logs/<reader>_<YYYY-MM-DD>.log`,
@@ -933,7 +938,7 @@ old length are still merged by their own length.
 Without a `timezone:` setting, file names, logs, and guard events use UTC. Add
 `timezone: America/Denver` (or another name) under `defaults:`, run
 `./dashboard.sh validate`, then `resetscripts`: new files get local names (and,
-with `csv_times: [ns, local]`, a `timestamp_local` column). The CSV time
+with `csv_times: [local]` or `[ns, local]`, a `timestamp_local` column). The CSV time
 `timestamp_ns` is UTC in every case, so files before and after line up. Files
 written before the change keep their UTC names. See
 [[7] Files](#7-files-outputs-and-output_basename) for the full list.

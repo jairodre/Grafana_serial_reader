@@ -44,7 +44,7 @@ class ReaderSpec:
     log_max_mb: float = 50.0      # at most this much log text per reader and day
     uses_commands: bool = False   # one of its guards runs a command action (needs scripts/)
     file_slots: bool = True       # fixed calendar slots from the 1st of the month (False = older naming)
-    csv_times: tuple[str, ...] = ("ns",)   # CSV time columns: ns always; utc, local optional
+    csv_times: tuple[str, ...] = ("ns",)   # CSV time columns: any of ns, utc, local
 
     @property
     def slug(self) -> str:
@@ -308,17 +308,17 @@ CSV_TIME_NAMES = ("utc", "ns", "local")   # file order of the CSV time columns
 
 
 def parse_csv_times(value: Any, reader_name: str) -> tuple[str, ...]:
-    """`csv_times: [ns]` (default), or with utc and/or local for readable dates."""
+    """`csv_times: [ns]` (default), `[local]`, `[ns, utc, local]`, ...: the CSV time columns.
+    The reader still records timestamp_ns for ROOT and InfluxDB in every case."""
     items = value.split(",") if isinstance(value, str) else value
     if not isinstance(items, (list, tuple)) or not items:
-        raise ValueError(f"Reader '{reader_name}' csv_times must be a list such as [ns] or [ns, utc, local]")
+        raise ValueError(f"Reader '{reader_name}' csv_times must be a list such as [ns], [local], "
+                         "or [ns, utc, local]")
     names = [str(item).strip().lower() for item in items]
     unknown = [name for name in names if name not in CSV_TIME_NAMES]
     if unknown:
         raise ValueError(f"Reader '{reader_name}' csv_times has unknown column(s) {', '.join(unknown)}; "
                          "use ns, utc, local")
-    if "ns" not in names:
-        raise ValueError(f"Reader '{reader_name}' csv_times must include ns")
     return tuple(name for name in CSV_TIME_NAMES if name in names)
 
 

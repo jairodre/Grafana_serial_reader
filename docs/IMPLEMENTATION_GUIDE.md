@@ -2021,12 +2021,12 @@ Each reader reads `timezone` from its own configuration at start
 - data file names: `<basename>_20261204T205001_123456MST.csv` instead of
   `..._20261205T035001_123456Z.csv` (the abbreviation keeps the two 01:xx hours of
   the November change apart);
-- CSV: with `csv_times: [ns, local]`, a `timestamp_local` column (ISO 8601 with
+- CSV: with `local` in `csv_times`, a `timestamp_local` column (ISO 8601 with
   offset). The default CSV time is `timestamp_ns` only (UTC nanoseconds, exact:
   `timestamp_ns()` subtracts the epoch instead of multiplying a float), the same
-  number as in ROOT files and InfluxDB. `csv_times` (`--csv-times`) chooses the
-  columns: `ns` always, `utc` and `local` optional, written in the order utc, ns,
-  local;
+  number as in ROOT files and InfluxDB. `csv_times` (`--csv-times`) chooses any
+  of `ns`, `utc`, `local`, written in the order utc, ns, local; it changes only
+  the CSV, ROOT and InfluxDB always get `timestamp_ns`;
 - `_metadata.csv`: `file_started_local`, `timezone`, `meter_connected_local`,
   `reconnected_local` in addition to the UTC keys;
 - `data/logs`: file date and line times in local time (new file at local

@@ -824,8 +824,10 @@ class ReaderManagerTests(unittest.TestCase):
             compose = yaml.safe_load(manager.compose_overlay([spec]))
             command = next(iter(compose["services"].values()))["command"]
             self.assertEqual(command[command.index("--csv-times") + 1], "ns,local")
-            for bad, message in (([], "must be a list"), (["utc"], "must include ns"),
-                                 (["ns", "date"], "has unknown column")):
+            config["readers"]["a"]["csv_times"] = ["local"]   # ns is not required
+            path.write_text(yaml.safe_dump(config, sort_keys=False))
+            self.assertEqual(manager.load_specs(path, root)[0].csv_times, ("local",))
+            for bad, message in (([], "must be a list"), (["ns", "date"], "has unknown column")):
                 config["readers"]["a"]["csv_times"] = bad
                 path.write_text(yaml.safe_dump(config, sort_keys=False))
                 with self.assertRaisesRegex(ValueError, f"Reader 'a' csv_times {message}"):

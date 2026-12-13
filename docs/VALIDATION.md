@@ -65,10 +65,12 @@ generated files in `app/runtime/`; `.gitignore` added; scaffold helpers removed)
 ## 2026-12-13 update: CSV time columns (`csv_times`, default only `timestamp_ns`)
 
 - CSV rows now carry one time by default, `timestamp_ns` (UTC nanoseconds since
-  1970). `csv_times: [ns, utc, local]` brings back the readable columns; `ns` is
-  required; unknown names are refused. Nanoseconds are now computed exactly
+  1970). `csv_times` chooses any of `ns`, `utc`, `local` (for example `[local]`
+  alone, or all three as before); unknown names are refused. Only the CSV
+  changes: ROOT and InfluxDB always keep `timestamp_ns` (tested with a
+  `[local]`-only CSV: the ROOT piece still holds the exact nanoseconds). Nanoseconds are now computed exactly
   (integer microseconds × 1000) for CSV and ROOT, instead of from a float.
-- Tests (146 Python tests and the 4 shell tests pass): default and full column
+- Tests (147 Python tests and the 4 shell tests pass): default, local-only, and full column
   sets with exact values, refused settings, the value reaching `--csv-times` in
   the Docker command and host arguments, slot CSV append and crash repair with
   the new header.

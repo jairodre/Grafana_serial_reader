@@ -33,24 +33,24 @@ STOP_REQUESTED = False
 DISPLAY_TZ: Any = None
 DISPLAY_TZ_NAME = ""
 
-# Time columns of CSV files, from the reader's `csv_times:` setting. timestamp_ns (UTC
-# nanoseconds since 1970) is always written; utc and local add readable ISO dates.
+# Time columns of CSV files, from the reader's `csv_times:` setting (default ns only).
+# Every row still gets its exact timestamp_ns internally (ROOT, InfluxDB); this only
+# chooses what the CSV shows: ns, utc, and/or local (ISO dates with their offset).
 CSV_TIME_COLUMNS = {"utc": "timestamp_utc", "ns": "timestamp_ns", "local": "timestamp_local"}
 CSV_TIMES: tuple[str, ...] = ("ns",)
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 def parse_csv_times(value: Any) -> tuple[str, ...]:
-    """`[ns]`, `[ns, utc]`, `[ns, utc, local]` (or "ns,utc"); in file order utc, ns, local."""
+    """Any of ns, utc, local, e.g. `[ns]`, `[local]`, `[ns, utc, local]` (or "ns,local");
+    always written in the order utc, ns, local."""
     items = value.split(",") if isinstance(value, str) else value
     if not isinstance(items, (list, tuple)) or not items:
-        raise ValueError("csv_times must be a list such as [ns] or [ns, utc, local]")
+        raise ValueError("csv_times must be a list such as [ns], [local], or [ns, utc, local]")
     names = [str(item).strip().lower() for item in items]
     unknown = [name for name in names if name not in CSV_TIME_COLUMNS]
     if unknown:
         raise ValueError(f"csv_times has unknown column(s) {', '.join(unknown)}; use ns, utc, local")
-    if "ns" not in names:
-        raise ValueError("csv_times must include ns (the exact time every tool can read)")
     return tuple(name for name in CSV_TIME_COLUMNS if name in names)
 
 
@@ -1728,7 +1728,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--csv-times",
         default="ns",
-        help="CSV time columns: ns (always), plus utc and/or local, e.g. ns,utc (default: ns)",
+        help="CSV time columns: any of ns, utc, local, e.g. local or ns,utc (default: ns)",
     )
     parser.add_argument(
         "--no-file-slots",

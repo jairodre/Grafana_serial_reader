@@ -539,6 +539,21 @@ class OutputsSlotTests(unittest.TestCase):
         self.assertEqual(names, ["L3_2025-12-26T1200.csv", "L3_2025-12-28T0000.csv",
                                  "L3_2025-12-29T1200.csv", "L3_2025-12-31T0000.csv"])
 
+    def test_local_only_csv_keeps_ns_in_root(self) -> None:
+        start = denver(2025, 12, 5, 8, 0)
+        reader.set_csv_times("local")
+        try:
+            files = self.outputs(start)
+            self.run_rows(files, start, 3, timedelta(seconds=1))
+        finally:
+            reader.set_csv_times("ns")
+        lines = (self.dir / "csv" / "L3_2025-12-05.csv").read_text().splitlines()
+        self.assertEqual(lines[:2], ["timestamp_local,S.v", "2025-12-05T08:00:00-07:00,0.0"])
+        piece = slots.find_pieces(self.dir / "root", "L3")[0].path
+        with uproot.open(piece) as handle:
+            times = handle["sensor_data"]["timestamp_ns"].array(library="np")
+        self.assertEqual(int(times[0]), reader.timestamp_ns(start))
+
     def test_bad_rotation_is_refused(self) -> None:
         with self.assertRaisesRegex(ValueError, "root_rotate '1.5h' is not a rotation"):
             self.outputs(denver(2025, 12, 5), root_hours="1.5h")
