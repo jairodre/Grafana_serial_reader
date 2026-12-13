@@ -44,6 +44,7 @@ class ReaderSpec:
     log_max_mb: float = 50.0      # at most this much log text per reader and day
     uses_commands: bool = False   # one of its guards runs a command action (needs scripts/)
     file_slots: bool = True       # fixed calendar slots from the 1st of the month (False = older naming)
+    csv_times: tuple[str, ...] = ("ns",)   # CSV time columns: ns always; utc, local optional
 
     @property
     def slug(self) -> str:
@@ -303,6 +304,24 @@ def parse_log_days(value: Any, reader_name: str) -> int:
     return value
 
 
+CSV_TIME_NAMES = ("utc", "ns", "local")   # file order of the CSV time columns
+
+
+def parse_csv_times(value: Any, reader_name: str) -> tuple[str, ...]:
+    """`csv_times: [ns]` (default), or with utc and/or local for readable dates."""
+    items = value.split(",") if isinstance(value, str) else value
+    if not isinstance(items, (list, tuple)) or not items:
+        raise ValueError(f"Reader '{reader_name}' csv_times must be a list such as [ns] or [ns, utc, local]")
+    names = [str(item).strip().lower() for item in items]
+    unknown = [name for name in names if name not in CSV_TIME_NAMES]
+    if unknown:
+        raise ValueError(f"Reader '{reader_name}' csv_times has unknown column(s) {', '.join(unknown)}; "
+                         "use ns, utc, local")
+    if "ns" not in names:
+        raise ValueError(f"Reader '{reader_name}' csv_times must include ns")
+    return tuple(name for name in CSV_TIME_NAMES if name in names)
+
+
 def parse_file_slots(value: Any, reader_name: str) -> bool:
     if not isinstance(value, bool):
         raise ValueError(f"Reader '{reader_name}' file_slots must be true or false "
@@ -411,6 +430,7 @@ def load_specs(
             log_days=parse_log_days(merged.get("log_days", 30), str(name)),
             log_max_mb=parse_log_max_mb(merged.get("log_max_mb", 50), str(name)),
             file_slots=parse_file_slots(merged.get("file_slots", True), str(name)),
+            csv_times=parse_csv_times(merged.get("csv_times", ["ns"]), str(name)),
             has_guards=bool(guards),
             uses_commands=any(a.type_name == "command" for g in guards for a in g.actions),
         )
@@ -514,6 +534,7 @@ def reader_arguments(
         "--device-reset-seconds", str(spec.device_reset_seconds),
         *log_arguments(spec, str((project_root / "data" / "logs").resolve())),
         *([] if spec.file_slots else ["--no-file-slots"]),
+        "--csv-times", ",".join(spec.csv_times),
     ]
     if stop_file is not None:
         arguments += ["--stop-file", str(stop_file)]
@@ -718,6 +739,7 @@ BUILTIN_DEFAULTS: dict[str, Any] = {
     "log_days": 30,
     "log_max_mb": 50,
     "file_slots": True,
+    "csv_times": ["ns"],
 }
 # Order of reader settings when configure writes readers.yaml; sensors always last.
 READER_KEY_ORDER = (
@@ -725,6 +747,7 @@ READER_KEY_ORDER = (
     "sample_line", "delimiter", "pm1xx", "outputs", "csv_rotate", "root_rotate",
     "csv_rotate_hours", "root_rotate_hours",
     "root_batch_size", "device_reset_seconds", "timezone", "log_days", "log_max_mb", "file_slots",
+    "csv_times",
 )
 SERIAL_ONLY_KEYS = ("sample_line", "delimiter", "baudrate", "device_reset_seconds")
 
@@ -735,6 +758,8 @@ def same_setting(key: str, left: Any, right: Any) -> bool:
             return normalize_outputs(left) == normalize_outputs(right)
         if key == "delimiter":
             return resolve_delimiter(left) == resolve_delimiter(right)
+        if key == "csv_times":
+            return parse_csv_times(left, "") == parse_csv_times(right, "")
         if key in {"csv_rotate", "root_rotate"}:
             slots = load_slots()
             return slots.parse_period(left).key == slots.parse_period(right).key
@@ -1027,6 +1052,7 @@ def compose_overlay(specs: list[ReaderSpec]) -> str:
                 "--device-reset-seconds", str(spec.device_reset_seconds),
                 *log_arguments(spec, "/app/data/logs"),
                 *([] if spec.file_slots else ["--no-file-slots"]),
+                "--csv-times", ",".join(spec.csv_times),
                 *(["--project-root", "/app"] if spec.has_guards else []),
             ],
             "depends_on": {"influxdb": {"condition": "service_healthy"}},
@@ -1657,6 +1683,7 @@ def run_self_tests(
                 "--reader", spec.name,
                 "--data-dir", temporary,
                 "--outputs", ",".join(spec.outputs),
+                "--csv-times", ",".join(spec.csv_times),
             ]
             result = subprocess.run(command, check=False)
             if result.returncode:

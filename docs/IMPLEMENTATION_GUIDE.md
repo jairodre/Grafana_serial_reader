@@ -2021,9 +2021,12 @@ Each reader reads `timezone` from its own configuration at start
 - data file names: `<basename>_20261204T205001_123456MST.csv` instead of
   `..._20261205T035001_123456Z.csv` (the abbreviation keeps the two 01:xx hours of
   the November change apart);
-- CSV: a `timestamp_local` column (ISO 8601 with offset) after `timestamp_utc`
-  and `timestamp_ns`, which are unchanged; ROOT files and InfluxDB keep
-  `timestamp_ns` only;
+- CSV: with `csv_times: [ns, local]`, a `timestamp_local` column (ISO 8601 with
+  offset). The default CSV time is `timestamp_ns` only (UTC nanoseconds, exact:
+  `timestamp_ns()` subtracts the epoch instead of multiplying a float), the same
+  number as in ROOT files and InfluxDB. `csv_times` (`--csv-times`) chooses the
+  columns: `ns` always, `utc` and `local` optional, written in the order utc, ns,
+  local;
 - `_metadata.csv`: `file_started_local`, `timezone`, `meter_connected_local`,
   `reconnected_local` in addition to the UTC keys;
 - `data/logs`: file date and line times in local time (new file at local
@@ -2218,7 +2221,8 @@ This version does not replay old database writes from CSV/ROOT automatically. Th
 | `pm1xx.py` | Meter discovery and selection (`auto`, serial, VISA resource), wavelength/bandwidth setup with read-back, `MEAS:POW?`/`MEAS:TEMP?`, and `SimulatedResourceManager` for tests. |
 | `self_test` | Parses the configured sample (or, for a power meter, reads a simulated PM103) and creates temporary selected-format files without serial/Influx access. |
 | `build_parser` | Declares every reader command-line argument and default (including `--simulate-meter`, `--project-root`, `--log-dir`, `--log-days`, `--log-max-mb`). |
-| `apply_timezone`, `set_display_timezone`, `local_time`, `file_stamp` | The reader's `timezone`: local times for file names, `timestamp_local`, metadata, logs, and guard events. |
+| `apply_timezone`, `set_display_timezone`, `local_time`, `file_stamp` | The reader's `timezone`: local times for file names, the optional `timestamp_local`, metadata, logs, and guard events. |
+| `set_csv_times`, `csv_header`, `csv_time_cells`, `timestamp_ns` | The CSV time columns from `csv_times` (default only `timestamp_ns`), and exact integer nanoseconds for CSV and ROOT. |
 | `DailyLog`, `TeeStream`, `start_log_files`, `stop_log_files` | The per-reader daily log file in `data/logs`: rotation by UTC date, deletion after `log_days`, daily `log_max_mb` cap, and console streams restored on exit. |
 | `main` | Installs signal handlers, chooses self-test/live mode, starts the log file for live mode, reports fatal errors (also into the log file), and returns exit status. |
 

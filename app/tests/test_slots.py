@@ -193,7 +193,7 @@ class SlotCsvTests(unittest.TestCase):
         second.close()
         lines = (self.dir / "data_2026-12-05.csv").read_text().splitlines()
         self.assertEqual(len(lines), 3)
-        self.assertEqual(lines[0], "timestamp_utc,timestamp_ns,S.v")
+        self.assertEqual(lines[0], "timestamp_ns,S.v")
 
     def test_incomplete_last_line_is_removed(self) -> None:
         sink = self.sink()
@@ -201,15 +201,15 @@ class SlotCsvTests(unittest.TestCase):
         sink.close()
         path = self.dir / "data_2026-12-05.csv"
         with path.open("a") as stream:
-            stream.write("2026-12-05T02:00:00+00:00,17963")   # power cut in the middle of a row
+            stream.write("17964696000000")   # power cut in the middle of a row
         again = self.sink()
         self.assertGreater(again.repaired, 0)
         again.write(utc(2026, 12, 5, 3), [3.0])
         again.close()
         lines = path.read_text().splitlines()
         self.assertEqual(len(lines), 3)
-        self.assertTrue(lines[2].startswith("2026-12-05T03:00:00+00:00,"))
-        self.assertTrue(all(line.count(",") == 2 for line in lines))
+        self.assertEqual(lines[2], f"{reader.timestamp_ns(utc(2026, 12, 5, 3))},3.0")
+        self.assertTrue(all(line.count(",") == 1 for line in lines))
 
     def test_different_fields_go_to_a_second_file(self) -> None:
         self.sink().close()

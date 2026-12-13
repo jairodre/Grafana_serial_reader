@@ -28,10 +28,46 @@ import yaml
 
 STOP_REQUESTED = False
 
-# Time zone for the dates people read (file names, timestamp_local, log files, guard
-# events, metadata). None = UTC only. Set from the reader's `timezone:` setting.
+# Time zone for the dates people read (file names, log files, guard events, metadata,
+# the optional CSV column timestamp_local). None = UTC. Set from the reader's `timezone:`.
 DISPLAY_TZ: Any = None
 DISPLAY_TZ_NAME = ""
+
+# Time columns of CSV files, from the reader's `csv_times:` setting. timestamp_ns (UTC
+# nanoseconds since 1970) is always written; utc and local add readable ISO dates.
+CSV_TIME_COLUMNS = {"utc": "timestamp_utc", "ns": "timestamp_ns", "local": "timestamp_local"}
+CSV_TIMES: tuple[str, ...] = ("ns",)
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def parse_csv_times(value: Any) -> tuple[str, ...]:
+    """`[ns]`, `[ns, utc]`, `[ns, utc, local]` (or "ns,utc"); in file order utc, ns, local."""
+    items = value.split(",") if isinstance(value, str) else value
+    if not isinstance(items, (list, tuple)) or not items:
+        raise ValueError("csv_times must be a list such as [ns] or [ns, utc, local]")
+    names = [str(item).strip().lower() for item in items]
+    unknown = [name for name in names if name not in CSV_TIME_COLUMNS]
+    if unknown:
+        raise ValueError(f"csv_times has unknown column(s) {', '.join(unknown)}; use ns, utc, local")
+    if "ns" not in names:
+        raise ValueError("csv_times must include ns (the exact time every tool can read)")
+    return tuple(name for name in CSV_TIME_COLUMNS if name in names)
+
+
+def set_csv_times(value: Any) -> None:
+    global CSV_TIMES
+    CSV_TIMES = parse_csv_times(value)
+
+
+def timestamp_ns(moment: datetime) -> int:
+    """Exact UTC nanoseconds since 1970 (no floating-point rounding)."""
+    return (moment - EPOCH) // timedelta(microseconds=1) * 1000
+
+
+def csv_time_cells(moment: datetime) -> list[Any]:
+    cells = {"utc": lambda: moment.isoformat(), "ns": lambda: timestamp_ns(moment),
+             "local": lambda: local_time(moment).isoformat()}
+    return [cells[name]() for name in CSV_TIMES]
 
 
 def load_timezone(name: Any) -> Any:
@@ -469,18 +505,11 @@ class CsvSink:
         self.path = directory / f"{basename}_{session_stamp or utc_stamp()}.csv"
         self._stream = self.path.open("x", newline="", encoding="utf-8")
         self._writer = csv.writer(self._stream)
-        self.local = DISPLAY_TZ is not None
-        self._writer.writerow(
-            ["timestamp_utc", "timestamp_ns"]
-            + (["timestamp_local"] if self.local else [])
-            + [channel.display_name for channel in channels]
-        )
+        self._writer.writerow(csv_header(channels))
         self._stream.flush()
 
     def write(self, timestamp: datetime, values: Sequence[int | float]) -> None:
-        timestamp_ns = int(timestamp.timestamp() * 1_000_000_000)
-        local = [local_time(timestamp).isoformat()] if self.local else []
-        self._writer.writerow([timestamp.isoformat(), timestamp_ns, *local, *values])
+        self._writer.writerow([*csv_time_cells(timestamp), *values])
         self._stream.flush()
 
     def close(self) -> None:
@@ -488,8 +517,7 @@ class CsvSink:
 
 
 def csv_header(channels: Sequence[Channel]) -> list[str]:
-    return (["timestamp_utc", "timestamp_ns"] + (["timestamp_local"] if DISPLAY_TZ is not None else [])
-            + [channel.display_name for channel in channels])
+    return [CSV_TIME_COLUMNS[name] for name in CSV_TIMES] + [channel.display_name for channel in channels]
 
 
 def csv_line(cells: Sequence[Any]) -> str:
@@ -548,7 +576,6 @@ class SlotCsvSink:
 
     def __init__(self, directory: Path, basename: str, channels: Sequence[Channel], label: str) -> None:
         directory.mkdir(parents=True, exist_ok=True)
-        self.local = DISPLAY_TZ is not None
         header = csv_line(csv_header(channels))
         self.appended = False
         self.repaired = 0
@@ -576,9 +603,7 @@ class SlotCsvSink:
         self._writer = csv.writer(self._stream)
 
     def write(self, timestamp: datetime, values: Sequence[int | float]) -> None:
-        timestamp_ns = int(timestamp.timestamp() * 1_000_000_000)
-        local = [local_time(timestamp).isoformat()] if self.local else []
-        self._writer.writerow([timestamp.isoformat(), timestamp_ns, *local, *values])
+        self._writer.writerow([*csv_time_cells(timestamp), *values])
         self._stream.flush()
 
     def close(self) -> None:
@@ -636,7 +661,7 @@ class RootSink:
         )
 
     def write(self, timestamp: datetime, values: Sequence[int | float]) -> None:
-        self._buffer["timestamp_ns"].append(int(timestamp.timestamp() * 1_000_000_000))
+        self._buffer["timestamp_ns"].append(timestamp_ns(timestamp))
         for channel, value in zip(self.channels, values):
             self._buffer[channel.root_name].append(value)
         if len(self._buffer["timestamp_ns"]) >= self.batch_size:
@@ -1621,7 +1646,7 @@ def apply_timezone(args: argparse.Namespace) -> None:
         pass  # a missing/invalid config is reported by the mode that needs it
     set_display_timezone(name)
     if DISPLAY_TZ is not None:
-        print(f"  Time zone:   {DISPLAY_TZ_NAME} (file names, timestamp_local, logs, guard events)")
+        print(f"  Time zone:   {DISPLAY_TZ_NAME} (file names, logs, guard events, metadata)")
 
 
 def stop_log_files(log: DailyLog) -> None:
@@ -1701,6 +1726,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Legacy shared CSV/ROOT rotation fallback; 0 disables",
     )
     parser.add_argument(
+        "--csv-times",
+        default="ns",
+        help="CSV time columns: ns (always), plus utc and/or local, e.g. ns,utc (default: ns)",
+    )
+    parser.add_argument(
         "--no-file-slots",
         action="store_true",
         help="Older file naming: new CSV/ROOT files at every start, rotated by run time "
@@ -1736,6 +1766,7 @@ def main(argv: Iterable[str] | None = None) -> int:
     log: DailyLog | None = None
     try:
         apply_timezone(args)
+        set_csv_times(args.csv_times)
         if args.self_test:
             return self_test(args)
         if not args.serial:

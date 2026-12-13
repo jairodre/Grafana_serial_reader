@@ -792,6 +792,9 @@ class ReaderManagerTests(unittest.TestCase):
             path.write_text(yaml.safe_dump(config, sort_keys=False))
             specs = {spec.name: spec for spec in manager.load_specs(path, root)}
             self.assertEqual([s.file_slots for s in specs.values()], [True, False])
+            self.assertEqual(specs["a"].csv_times, ("ns",))   # default: only timestamp_ns
+            args = manager.reader_arguments(specs["a"], root)
+            self.assertEqual(args[args.index("--csv-times") + 1], "ns")
             self.assertNotIn("--no-file-slots", manager.reader_arguments(specs["a"], root))
             self.assertIn("--no-file-slots", manager.reader_arguments(specs["b"], root))
             compose = yaml.safe_load(manager.compose_overlay(list(specs.values())))
@@ -814,6 +817,20 @@ class ReaderManagerTests(unittest.TestCase):
             path.write_text(yaml.safe_dump(config, sort_keys=False))
             self.assertEqual(manager.load_specs(path, root)[0].csv_rotate, "1w")
             config["readers"]["a"] = reader("/dev/ttyACM0")
+            config["readers"]["a"]["csv_times"] = ["local", "ns"]
+            path.write_text(yaml.safe_dump(config, sort_keys=False))
+            spec = manager.load_specs(path, root)[0]
+            self.assertEqual(spec.csv_times, ("ns", "local"))   # always in file order
+            compose = yaml.safe_load(manager.compose_overlay([spec]))
+            command = next(iter(compose["services"].values()))["command"]
+            self.assertEqual(command[command.index("--csv-times") + 1], "ns,local")
+            for bad, message in (([], "must be a list"), (["utc"], "must include ns"),
+                                 (["ns", "date"], "has unknown column")):
+                config["readers"]["a"]["csv_times"] = bad
+                path.write_text(yaml.safe_dump(config, sort_keys=False))
+                with self.assertRaisesRegex(ValueError, f"Reader 'a' csv_times {message}"):
+                    manager.load_specs(path, root)
+            del config["readers"]["a"]["csv_times"]
             config["readers"]["a"]["file_slots"] = "yes"
             path.write_text(yaml.safe_dump(config, sort_keys=False))
             with self.assertRaisesRegex(ValueError, "file_slots must be true or false"):

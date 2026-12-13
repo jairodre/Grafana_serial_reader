@@ -241,8 +241,8 @@ class PlotSkipTests(unittest.TestCase):
             self.assertEqual(reader.self_test(args), 0)
             csv_file = next((Path(temp) / "self-test" / "csv").glob("*.csv"))
             header, row = csv_file.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(header.split(",")[2:], ["A.a", "A.c", "B.d"])
-            self.assertEqual(row.split(",")[2:], ["1", "3.5", "6.25"])
+            self.assertEqual(header.split(",")[1:], ["A.a", "A.c", "B.d"])   # after timestamp_ns
+            self.assertEqual(row.split(",")[1:], ["1", "3.5", "6.25"])
             root_file = next((Path(temp) / "self-test" / "root").glob("*.root"))
             with uproot.open(root_file) as handle:
                 self.assertEqual(
@@ -404,14 +404,28 @@ class TimezoneTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unknown timezone 'Mountain'"):
             reader.set_display_timezone("Mountain")
 
-    def test_csv_gets_a_local_time_column(self) -> None:
+    def test_csv_time_columns(self) -> None:
         channel = reader.Channel("S", "v", "", "float")
-        sink = reader.CsvSink(self.dir, "data", [channel], session_stamp="x")
-        sink.write(self.WINTER, [1.5])
-        sink.close()
-        rows = (self.dir / "data_x.csv").read_text().splitlines()
-        self.assertEqual(rows, ["timestamp_utc,timestamp_ns,timestamp_local,S.v",
-                                "2026-12-05T03:50:01+00:00,1796442601000000000,2026-12-04T20:50:01-07:00,1.5"])
+        moment = self.WINTER.replace(microsecond=123456)
+        cases = {
+            "ns": ["timestamp_ns,S.v", "1796442601123456000,1.5"],   # default: exact, no rounding
+            "local,ns,utc": ["timestamp_utc,timestamp_ns,timestamp_local,S.v",
+                             "2026-12-05T03:50:01.123456+00:00,1796442601123456000,"
+                             "2026-12-04T20:50:01.123456-07:00,1.5"],
+        }
+        try:
+            for index, (setting, expected) in enumerate(cases.items()):
+                reader.set_csv_times(setting)
+                sink = reader.CsvSink(self.dir, "data", [channel], session_stamp=str(index))
+                sink.write(moment, [1.5])
+                sink.close()
+                self.assertEqual((self.dir / f"data_{index}.csv").read_text().splitlines(), expected)
+            for bad in ("utc", "", "ns,seconds", []):
+                with self.assertRaises(ValueError, msg=bad):
+                    reader.set_csv_times(bad)
+        finally:
+            reader.set_csv_times("ns")
+        self.assertEqual(reader.build_parser().parse_args(["--self-test"]).csv_times, "ns")
 
     def test_metadata_and_log_files_use_local_dates(self) -> None:
         from unittest.mock import patch
@@ -653,7 +667,7 @@ class PowerMeterReaderTests(unittest.TestCase):
         self.assertEqual(meter._rm, None)
         data_file = next(p for p in (self.dir / "data" / "csv").glob("*.csv") if not p.name.endswith("_metadata.csv"))
         rows = data_file.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(rows[0].split(",")[2:], ["PM103.power", "PM103.temperature"])
+        self.assertEqual(rows[0].split(","), ["timestamp_ns", "PM103.power", "PM103.temperature"])
         self.assertGreater(len(rows) - 1, 10)
         metadata = data_file.with_name(data_file.stem + "_metadata.csv").read_text(encoding="utf-8")
         self.assertIn(f"data_file,{data_file.name}", metadata)

@@ -148,7 +148,7 @@ defaults:
   baudrate: 115200
   outputs: [csv, root]             # [7] files saved for every reader
   log_days: 30                     # [7] a log file per reader and day in data/logs, kept 30 days
-  timezone: America/Denver         # [7] dates in file names, CSV, and logs in Mountain time
+  timezone: America/Denver         # [7] dates in file names and logs in Mountain time
   measurement: arduino_data
 
 dashboards:                        # [9] optional: arrange a dashboard's panels yourself
@@ -391,15 +391,32 @@ those dates are in that time zone, with daylight saving handled automatically:
 |---|---|---|
 | File names (slots) | `current_data_2026-12-05.csv`: the UTC day | `current_data_2026-12-04.csv`: the Mountain-time day |
 | ROOT piece names (and the names with `file_slots: false`) | `…_20261205T035001_123456Z.root` | `…_20261204T205001_123456MST.root` |
-| CSV columns | `timestamp_utc`, `timestamp_ns`, values | also `timestamp_local`, e.g. `2026-12-04T20:50:01.123-07:00` |
+| CSV column `timestamp_local` (only with `csv_times: [ns, local]`) | UTC | e.g. `2026-12-04T20:50:01.123-07:00` |
 | `data/logs` file dates and line times | UTC, new file at UTC midnight | Mountain time, new file at local midnight |
 | Guard events, `./dashboard.sh guards`, messages' `{time}`, power-meter metadata | UTC | Mountain time (`MST`/`MDT`), plus UTC where it was already written |
 
-`timestamp_utc` and `timestamp_ns` stay in every CSV, and ROOT files and
-InfluxDB keep the time zone-free `timestamp_ns`, so data from before and after
-the change line up. Every local time carries its offset (`-07:00` in winter,
-`-06:00` in summer), so the hour that repeats when clocks go back in November is
-never ambiguous. Grafana already shows times in your browser's time zone.
+CSV and ROOT files and InfluxDB all keep the time zone-free `timestamp_ns`, so
+data from before and after the change line up. Every local time carries its
+offset (`-07:00` in winter, `-06:00` in summer), so the hour that repeats when
+clocks go back in November is never ambiguous. Grafana already shows times in
+your browser's time zone.
+
+**Time columns in CSV files: `csv_times`.** By default a CSV row has one time,
+`timestamp_ns`: the exact UTC time in nanoseconds since 1970, the same number as
+in ROOT and InfluxDB. That keeps files small (about a third of the size with
+all three columns). Readable dates are easy to get back, for example in Python
+`pd.to_datetime(df["timestamp_ns"], unit="ns", utc=True).dt.tz_convert("America/Denver")`,
+or in Excel `=A2/86400000000000+DATE(1970,1,1)` (UTC). To also write them in
+the file, add them (under `defaults:` or on one reader):
+
+| `csv_times` | CSV time columns |
+|---|---|
+| `[ns]` (default) | `timestamp_ns` |
+| `[ns, utc]` | `timestamp_utc`, `timestamp_ns` |
+| `[ns, utc, local]` | `timestamp_utc`, `timestamp_ns`, `timestamp_local` (local time of `timezone`) |
+
+`ns` is always included. A change of `csv_times` changes the CSV header, so the
+current slot continues in `<basename>_<slot>_2.csv`; the next slot is normal again.
 
 Everything a reader prints (start-up details, `[IGNORED]` lines, serial or meter
 errors, `[GUARD]` lines) is also kept in `data/logs/<reader>_<YYYY-MM-DD>.log`,
@@ -913,11 +930,12 @@ old length are still merged by their own length.
 
 ### Why are the times in my files UTC?
 
-Without a `timezone:` setting, file names, CSV timestamps, logs, and guard
-events use UTC. Add `timezone: America/Denver` (or another name) under
-`defaults:`, run `./dashboard.sh validate`, then `resetscripts`: new files get
-local names and a `timestamp_local` column, and the old `timestamp_utc` column
-stays. Files written before the change keep their UTC names. See
+Without a `timezone:` setting, file names, logs, and guard events use UTC. Add
+`timezone: America/Denver` (or another name) under `defaults:`, run
+`./dashboard.sh validate`, then `resetscripts`: new files get local names (and,
+with `csv_times: [ns, local]`, a `timestamp_local` column). The CSV time
+`timestamp_ns` is UTC in every case, so files before and after line up. Files
+written before the change keep their UTC names. See
 [[7] Files](#7-files-outputs-and-output_basename) for the full list.
 
 ### Short spikes disappear when I zoom out

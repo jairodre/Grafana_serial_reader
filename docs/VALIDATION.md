@@ -62,6 +62,19 @@ generated files in `app/runtime/`; `.gitignore` added; scaffold helpers removed)
 - Not run here: real `docker compose` (path resolution checked against the
   Docker documentation), `dashboard.ps1`, and the packaging scripts.
 
+## 2026-12-13 update: CSV time columns (`csv_times`, default only `timestamp_ns`)
+
+- CSV rows now carry one time by default, `timestamp_ns` (UTC nanoseconds since
+  1970). `csv_times: [ns, utc, local]` brings back the readable columns; `ns` is
+  required; unknown names are refused. Nanoseconds are now computed exactly
+  (integer microseconds × 1000) for CSV and ROOT, instead of from a float.
+- Tests (146 Python tests and the 4 shell tests pass): default and full column
+  sets with exact values, refused settings, the value reaching `--csv-times` in
+  the Docker command and host arguments, slot CSV append and crash repair with
+  the new header.
+- Run of the reader program with a simulated PM103 (one field): 30 bytes per row
+  with `ns`, 95 bytes with `ns,utc,local`. `selftest` of the PM103 example passes.
+
 ## 2026-12-06 update: `csv_rotate` / `root_rotate` with units, weeks from Monday
 
 - New settings `csv_rotate` and `root_rotate`: `12h`, `36h`, `1d`, `4d`, `1w`,
