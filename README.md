@@ -301,6 +301,24 @@ one graph (`L2` and `L2T` share "Line 2"). A sensor is always a run of
 consecutive values, so to split one line into more graphs, split it into more
 sensors. Legend names are `sensor/channel`, such as `L2T/L2 Total`.
 
+**Colors: `color`.** By default Grafana colors the lines of a graph in order
+(green, yellow, blue, orange, red, ...), and the latest-values panel shows plain
+numbers. To give a value a fixed color, add `color` to its field:
+
+```yaml
+        fields:
+          - {name: CH0, unit: C, color: green}
+          - {name: CH2, unit: C, color: yellow}
+          - {name: CH4, unit: C, color: "#3274d9"}
+```
+
+The line keeps that color in its graph, whatever the order or the other lines,
+and its number in the latest-values panel is shown in the same color. Names:
+`green`, `yellow`, `blue`, `orange`, `red`, `purple`, each also with `light-`,
+`super-light-`, `semi-dark-`, or `dark-` (e.g. `dark-blue`), plus `white`,
+`black`, `gray`; or a hex color `#rrggbb` (in quotes in YAML, because of the `#`).
+Fields without `color` keep Grafana's automatic colors.
+
 ### [5] Hiding and dropping values: `plot` and `skip`
 
 | Setting | Must be in the line | Saved to CSV/ROOT | Shown in Grafana |

@@ -719,6 +719,13 @@ a field creates a new series and leaves the old one visible in Grafana until it
 leaves the time range or the bucket retention removes it. A field set to
 `plot: false` simply stops receiving new points.
 
+`color:` on a field (`green`, `dark-blue`, `"#ff8800"`, ...; `check_color`) gives
+that series a fixed color: `color_override()` adds a Grafana override to its
+graph and latest-values panel, matched by a regular expression on the series
+name Grafana builds from the InfluxDB labels (`value {channel="CH0", sensor=...}`)
+or on the short `sensor/channel` name. Fields without `color` keep Grafana's
+automatic colors, and latest values stay plain unless the panel has colors.
+
 The separator is set with `delimiter` (default `comma`). `auto` picks tab, comma,
 or semicolon from each line, otherwise runs of spaces. Write tabs in `sample_line`
 as `\t` inside double quotes.

@@ -2,6 +2,22 @@
 
 Validation date: 2026-07-16 (America/Denver)
 
+## 2026-12-15 update: `color` per field
+
+- A field can set `color:` (Grafana color names such as `green`, `dark-blue`,
+  `light-orange`, or `#rrggbb`); anything else is refused by `validate`. The
+  generated graph and latest-values panels get one Grafana override per colored
+  field (fixed color), and latest values are then shown in their colors.
+- The override matches the series by a regular expression on its Grafana name.
+  Checked against Grafana 12.4's source: overrides are matched on the default
+  name built from the InfluxDB labels in sorted order, `value {channel="CH0",
+  sensor="Sensor_2", setup=..., unit=...}`; the pattern also accepts the
+  dashboards' short name `Sensor_2/CH0`. Tested in JavaScript with Grafana's own
+  pattern parsing: 12 of 12 cases right, including no match for `CH01`, `CH10`,
+  `Sensor_1`, or `Sensor_22`, and names with dots, dashes, and slashes.
+- Manager test: overrides in graph and latest panels, `colorMode` value only
+  where colors are set, readers without colors unchanged, invalid colors refused.
+
 ## 2026-12-02 update: `delimiter`, `plot: false`, `skip: true`
 
 Tested on a copy of the project with all packages from `app/reader/requirements.txt`:

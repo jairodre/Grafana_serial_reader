@@ -778,6 +778,37 @@ class ReaderManagerTests(unittest.TestCase):
 
     # ---- logs ---------------------------------------------------------------
 
+    def test_field_colors(self) -> None:
+        fields = [{"name": "CH0", "color": "green"}, {"name": "CH1"},
+                  {"name": "CH2", "color": "#FF8800"}, {"name": "CH3", "color": "dark-blue", "plot": False}]
+        config = {"readers": {"a": {**reader("/dev/ttyACM0", fields), "dashboard": "D"},
+                              "b": {**reader("/dev/ttyACM1"), "dashboard": "D"}}}
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "readers.yaml"
+            path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+            manager.load_specs(path, Path(temp))
+            panels = manager.build_dashboards(path)["d"]["panels"]
+            graphs = [p for p in panels if p["type"] == "timeseries"]
+            stats = [p for p in panels if p["type"] == "stat"]
+            colored = graphs[0]["fieldConfig"]["overrides"]
+            self.assertEqual([o["properties"][0]["value"] for o in colored],
+                             [{"mode": "fixed", "fixedColor": "green"}, {"mode": "fixed", "fixedColor": "#ff8800"}])
+            self.assertEqual(colored[0]["matcher"],
+                             {"id": "byRegexp",
+                              "options": '/^Sensor\\/CH0$|[{ ]channel="CH0".*[ ]sensor="Sensor"/'})
+            self.assertEqual(stats[0]["fieldConfig"]["overrides"], colored)   # latest values: same colors
+            self.assertEqual(stats[0]["options"]["colorMode"], "value")
+            # a reader without colors keeps plain latest values
+            self.assertEqual(graphs[1]["fieldConfig"]["overrides"], [])
+            self.assertEqual(stats[1]["options"]["colorMode"], "none")
+            for bad in ("greeen", "#12345", 3, "rgb(1,2,3)"):
+                fields[1]["color"] = bad
+                path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "Sensor 'Sensor' field 'CH1' color .* is not a color"):
+                    manager.load_specs(path, Path(temp))
+            for good in ("light-green", "super-light-purple", "semi-dark-orange", "RED", "#abc"):
+                self.assertTrue(manager.check_color(good, "x"))
+
     def test_file_slots_setting(self) -> None:
         config = {
             "defaults": {"csv_rotate": "36h", "root_rotate_hours": 0},

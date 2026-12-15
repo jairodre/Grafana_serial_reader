@@ -160,6 +160,40 @@ def split_fields(line: str, delimiter: str) -> list[str]:
     return [part.strip() for part in line.split(delimiter)]
 
 
+GRAFANA_HUES = ("red", "orange", "yellow", "green", "blue", "purple")
+GRAFANA_SHADES = ("super-light-", "light-", "", "semi-dark-", "dark-")
+GRAFANA_COLORS = {f"{shade}{hue}" for hue in GRAFANA_HUES for shade in GRAFANA_SHADES} | {
+    "white", "black", "gray", "grey", "text"}
+COLOR_HELP = ("a Grafana color (green, yellow, blue, orange, red, purple, optionally with light-, "
+              "super-light-, semi-dark-, or dark-, e.g. dark-blue) or #rrggbb")
+
+
+def check_color(value: Any, where: str) -> str:
+    """`color:` of a field: a Grafana color name or #rgb / #rrggbb."""
+    text = str(value).strip().lower() if isinstance(value, str) else ""
+    if text in GRAFANA_COLORS or re.fullmatch(r"#(?:[0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})", text):
+        return text
+    raise ValueError(f"{where} color {value!r} is not a color; use {COLOR_HELP}")
+
+
+def js_regex_escape(text: str) -> str:
+    return re.sub(r"([\\^$.*+?()\[\]{}|/-])", r"\\\1", text)
+
+
+def color_override(sensor: str, channel: str, color: str) -> dict[str, Any]:
+    """Grafana override giving one series a fixed color.
+
+    Grafana matches overrides by the series' default name, which it builds from the
+    InfluxDB labels in sorted order: value {channel="CH0", sensor="L2", setup=..., unit=...}.
+    The pattern also accepts the short name sensor/channel shown by these dashboards
+    (a latest-values panel may see it, as it reuses its graph's data)."""
+    s, c = js_regex_escape(sensor), js_regex_escape(channel)
+    return {
+        "matcher": {"id": "byRegexp", "options": f'/^{s}\\/{c}$|[{{ ]channel="{c}".*[ ]sensor="{s}"/'},
+        "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": color}}],
+    }
+
+
 def validate_sensor_config(data: dict[str, Any], reader_name: str) -> None:
     """Check sensors, fields, delimiter, and sample_line for one reader.
 
@@ -200,6 +234,8 @@ def validate_sensor_config(data: dict[str, Any], reader_name: str) -> None:
                     raise ValueError(
                         f"Sensor '{sensor_name}' field '{field_name}' {flag} must be true or false"
                     )
+            if "color" in field:
+                check_color(field["color"], f"Sensor '{sensor_name}' field '{field_name}'")
             if not sensor_enabled or field.get("skip", False):
                 columns.append(None)
                 continue
@@ -1145,13 +1181,20 @@ def dashboard_groups(path: Path) -> list[dict[str, Any]]:
                 and not field.get("skip", False)
                 and field.get("plot", True)
             ]
+            colors = [
+                (str(sensor_name), str(field.get("name", f"CH{index}")), str(field["color"]).strip().lower())
+                for index, field in enumerate(sensor.get("fields", []))
+                if isinstance(field, dict) and field.get("color")
+                and not field.get("skip", False) and field.get("plot", True)
+            ]
             if not plotted:
                 continue
             title = str(sensor.get("title", sensor_name)).strip() or str(sensor_name)
             group = groups.setdefault(
-                title, {"title": title, "sensors": [], "units": set(), "scale": []}
+                title, {"title": title, "sensors": [], "units": set(), "scale": [], "colors": []}
             )
             group["sensors"].append((str(sensor_name), [name for name, _ in plotted]))
+            group["colors"].extend(colors)
             for name, unit in plotted:
                 if pm1xx is not None and pm1xx.quantity_of(name) == "power":
                     # Stored in W; shown in the unit the field sets (mW, µW, ...).
@@ -1523,6 +1566,7 @@ def build_dashboard(
         reader, group = placement["reader"], placement["group"]
         grid = {"h": placement["h"], "w": placement["w"], "x": placement["x"], "y": placement["y"]}
         unit = grafana_unit(group["units"])
+        overrides = [color_override(*item) for item in group.get("colors", [])]
         defaults: dict[str, Any] = {"displayName": display_name}
         if unit:
             defaults["unit"] = unit
@@ -1540,7 +1584,7 @@ def build_dashboard(
                             "custom": {"drawStyle": "line", "lineInterpolation": "linear",
                                        "lineWidth": 1, "showPoints": "auto"},
                         },
-                        "overrides": [],
+                        "overrides": overrides,
                     },
                     "options": {
                         "legend": {"calcs": [], "displayMode": "list", "placement": "bottom",
@@ -1571,13 +1615,13 @@ def build_dashboard(
                 "gridPos": grid,
                 "fieldConfig": {
                     "defaults": {**defaults, "color": {"mode": "fixed", "fixedColor": "text"}},
-                    "overrides": [],
+                    "overrides": overrides,
                 },
                 "options": {
                     "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": False},
                     "orientation": "horizontal",
                     "textMode": "value_and_name",
-                    "colorMode": "none",
+                    "colorMode": "value" if overrides else "none",   # value: numbers in their color
                     "graphMode": "none",
                     "justifyMode": "auto",
                     "wideLayout": True,
